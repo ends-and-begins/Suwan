@@ -453,11 +453,12 @@ class ReportTaskStore:
             self._transition(db, task_id, "ready", "resumed")
             return True
 
-    def reattach_waiting_delegation(self, task_id: str) -> bool:
-        """Restore the same attempt when an older P2 coordinator paused its wait."""
+    def reattach_waiting_delegation(self, task_id: str, *, verified_step: tuple[str, int] | None = None) -> bool:
+        """Reattach a paused attempt after the caller verifies any legacy P3 delegation."""
+        reason = "p2_waiting_for_executor" if verified_step is None else "model_failed"
         with self._database(write=True) as db:
             task = self._task(db, task_id)
-            if (task["state"], task["reason"]) != ("paused", "p2_waiting_for_executor"):
+            if (task["state"], task["reason"]) != ("paused", reason):
                 return False
             step = db.execute(
                 """SELECT * FROM report_step WHERE task_id = ? AND state != 'completed'
@@ -465,6 +466,8 @@ class ReportTaskStore:
                 (task_id,),
             ).fetchone()
             if step is None or step["state"] != "pending" or step["attempt"] < 1:
+                return False
+            if verified_step is not None and (step["id"], step["attempt"]) != verified_step:
                 return False
             if json.loads(step["spec_json"])["kind"] not in {"extract", "synthesize"}:
                 return False

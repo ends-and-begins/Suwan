@@ -39,6 +39,21 @@ class ReplicaProtocolTest(unittest.TestCase):
     def execute(self, operation, **fields):
         return self.server.execute(operation, {**self.identity, **fields}, self.token)
 
+    def test_verified_blob_cleans_abandoned_chunks_without_download(self):
+        raw = b"a" * MAX_BLOB_BYTES
+        digest = self.publisher.put_blob(raw)
+        event = self.publisher.append("checkpoint-cleanup", "report", "checkpoint", {}, [digest])
+        sync_events(self.client, self.local)
+        with patch.object(_TransferCache, "clear", side_effect=sqlite3.OperationalError("fixture cleanup busy")):
+            self.assertEqual(fetch_objects(self.client, self.local, event), [digest])
+        self.assertEqual(self.local.get_blob(digest), raw)
+        cache = _TransferCache(self.local)
+        self.assertEqual(bytes(cache.load(digest)[0]), raw)
+        reopened = ReplicaStore(self.local_path)
+        with patch.object(self.client, "replica_chunk", side_effect=AssertionError("re-downloaded durable object")):
+            self.assertEqual(fetch_objects(self.client, reopened, event), [])
+        self.assertEqual(cache.load(digest), (bytearray(), None))
+
     def test_only_a_paired_reader_receives_committed_objects(self):
         visible = self.publisher.put_blob(b"data retained by a checkpoint")
         private = self.publisher.put_blob(b"an uncommitted fixture")

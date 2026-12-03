@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Collection
-from contextlib import closing
+from contextlib import closing, suppress
 from hashlib import sha256
 
 from suwan.tasks.node_protocol import REPLICA_CHUNK_BYTES, NodeClient, NodeProtocolError, _check_replica_chunk
@@ -43,8 +43,12 @@ def sync_events(client: NodeClient, local: ReplicaStore, *, limit: int = 32) -> 
 class _TransferCache:
     """Durable local staging for bounded chunks, separate from installed objects."""
 
+    @staticmethod
+    def path_for(local: ReplicaStore):
+        return local.path.with_name(f"{local.path.name}.transfers.sqlite3")
+
     def __init__(self, local: ReplicaStore):
-        self.path = local.path.with_name(f"{local.path.name}.transfers.sqlite3")
+        self.path = self.path_for(local)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             app_id = db.execute("PRAGMA application_id").fetchone()[0]
@@ -115,6 +119,11 @@ class _TransferCache:
         with closing(self._connect()) as db, db:
             db.execute("DELETE FROM transfer_chunk WHERE object_sha = ?", (sha,))
 
+    def clear_verified(self, sha: str) -> None:
+        # A verified object is already durable in the replica. Retry cleanup on the next fetch.
+        with suppress(sqlite3.Error, OSError, ReplicaIntegrityError):
+            self.clear(sha)
+
 
 def _download(client: NodeClient, cache: _TransferCache, sha: str) -> bytes:
     accumulated, total = cache.load(sha)
@@ -140,6 +149,11 @@ def fetch_objects(
     if not selected.issubset(event["objects"]):
         raise ValueError("object is outside this replica event")
     missing = [sha for sha in local.missing(event) if sha in selected]
+    if selected and _TransferCache.path_for(local).exists():
+        with suppress(sqlite3.Error, OSError, ReplicaIntegrityError):
+            cache = _TransferCache(local)
+            for sha in sorted(selected.difference(missing)):
+                cache.clear_verified(sha)
     if missing:
         cache = _TransferCache(local)
         for sha in missing:
@@ -147,7 +161,8 @@ def fetch_objects(
             try:
                 local.put_blob(data, expected_sha256=sha)
             except ReplicaIntegrityError:
-                cache.clear(sha)
+                with suppress(sqlite3.Error, OSError, ReplicaIntegrityError):
+                    cache.clear(sha)
                 raise
-            cache.clear(sha)
+            cache.clear_verified(sha)
     return missing

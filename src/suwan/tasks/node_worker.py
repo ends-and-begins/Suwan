@@ -89,11 +89,22 @@ class ReportNodeWorker:
         self._set_status(status, error_code)
 
     def claim(self, *, checkpoint_seq: int | None = None) -> dict[str, Any] | None:
-        """Ask for work or return a held lease only after renewing it."""
+        """Ask for work, reconciling an earlier scoped lease with the coordinator."""
         if self._lease is not None:
-            if checkpoint_seq is not None and self._lease["payload"].get("checkpoint_seq") != checkpoint_seq:
+            if checkpoint_seq is None:
+                return self.lease if self.renew() else None
+            held_seq = self._lease["payload"].get("checkpoint_seq")
+            if type(checkpoint_seq) is not int or type(held_seq) is not int or checkpoint_seq < held_seq:
                 return None
-            return self.lease if self.renew() else None
+            if self._result is not None or self._failure is not None:
+                # Only replay the saved result or failure. A claim never computes the prior step.
+                self.complete()
+            elif checkpoint_seq == held_seq:
+                return self.lease if self.renew() else None
+            else:
+                self.renew()
+            if self._lease is not None or checkpoint_seq == held_seq:
+                return None
         try:
             self._lease = self._client.claim() if checkpoint_seq is None else self._client.claim(
                 checkpoint_seq=checkpoint_seq

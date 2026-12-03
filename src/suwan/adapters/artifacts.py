@@ -1,8 +1,9 @@
 """Create independent artifacts atomically without replacing earlier output."""
 from __future__ import annotations
 
-import os
+import errno
 import hashlib
+import os
 import tempfile
 import uuid
 from contextlib import suppress
@@ -44,12 +45,32 @@ def check_pending_commit(path: str | Path) -> None:
             raise DataFileError(path, "上次提交未完成，请先恢复保留的原文件：" + "，".join(map(str, recoveries)))
 
 
+def _rename_no_replace(source: Path, destination: Path) -> None:
+    """Use an atomic rename where Python does not expose hard links."""
+    import ctypes
+
+    try:
+        rename = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError:
+        raise OSError(errno.ENOTSUP, "Atomic publication without replacement is unavailable", destination) from None
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    current_directory, no_replace = -100, 1  # AT_FDCWD and RENAME_NOREPLACE.
+    if rename(current_directory, os.fsencode(source), current_directory, os.fsencode(destination), no_replace) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), source, None, destination)
+
+
 def _publish_no_replace(source: Path, destination: Path) -> None:
     if os.name == "nt":
         os.rename(source, destination)  # Windows rename refuses an existing name.
+    elif (link := getattr(os, "link", None)) is not None:
+        link(source, destination)
+        # At this point the complete destination is visible. Stage cleanup cannot undo it.
+        with suppress(OSError):
+            source.unlink()
     else:
-        os.link(source, destination)
-        source.unlink()
+        _rename_no_replace(source, destination)
 
 
 def _isolate(path: Path, folder: Path) -> Path:
@@ -68,6 +89,8 @@ def _restore_isolated(isolated: Path, path: Path) -> str:
         return ""
     try:
         _publish_no_replace(isolated, path)
+        with suppress(OSError):
+            isolated.unlink(missing_ok=True)
         return ""
     except OSError:
         return f"；保留的原文件可从此处恢复：{isolated}"
@@ -179,10 +202,7 @@ def publish_artifact(path: str | Path, content: str | bytes) -> Path:
             stream.flush()
             os.fsync(stream.fileno())
         try:
-            if os.name == "nt":
-                os.rename(temporary, destination)
-            else:
-                os.link(temporary, destination)
+            _publish_no_replace(temporary, destination)
         except FileExistsError:
             if destination.is_symlink() or destination.read_bytes() != payload:
                 raise
@@ -216,10 +236,7 @@ def create_artifact(directory: str | Path, stem: str, suffix: str, content: str 
         for _ in range(10):
             destination = folder / f"{stem}_{uuid.uuid4().hex}{suffix}"
             try:
-                if os.name == "nt":
-                    os.rename(temporary, destination)
-                else:
-                    os.link(temporary, destination)
+                _publish_no_replace(temporary, destination)
                 return destination
             except FileExistsError:
                 continue

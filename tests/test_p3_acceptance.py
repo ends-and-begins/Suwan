@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+from contextlib import closing
 from functools import partial
 import json
 from pathlib import Path
@@ -177,3 +178,26 @@ class P3ReportRecoveryTest(unittest.TestCase):
         with self.runner.claim_guard(event) as active:
             self.assertFalse(active)
         self.assertEqual(self.queue.get(event["event_key"])["state"], "cancelled")
+
+    def test_cancelled_report_reconciles_busy_delegation_after_restart(self):
+        step = self.runner.reports.claim(self.task)
+        report = self.runner.reports.get(self.task)
+        self.runner._model(report, step, report["revision"])
+        key = _delegation_key(self.task, step)
+        self.assertIsNotNone(self.queue.claim("worker", "instance", 2.5, task_id=key))
+
+        with closing(sqlite3.connect(self.queue.path)) as blocked:
+            blocked.execute("BEGIN IMMEDIATE")
+            self.assertTrue(self.runner.cancel(self.task))
+            self.assertEqual(self.runner.status(self.task)["delegation_cleanup"], "pending")
+            self._close(self.runner)
+            blocked.rollback()
+        self.assertEqual(self.queue.get(key)["state"], "leased")
+
+        reopened = self._open()
+        reopened.recover()
+        self.assertEqual(reopened.status(self.task)["state"], "cancelled")
+        self.assertEqual(self.queue.get(key)["state"], "cancelled")
+        self.assertFalse(reopened.cancel(self.task))
+        cancelled = [event for event in self.queue.events() if event["event"] == "cancelled"]
+        self.assertEqual(len(cancelled), 1)

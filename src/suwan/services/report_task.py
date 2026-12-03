@@ -54,6 +54,10 @@ class ReportModel(Protocol):
         ...
 
 
+class ReportDelegationBusy(Exception):
+    """The local delegation store is temporarily busy; keep the durable claim."""
+
+
 class ReportStepBlocked(Exception):
     def __init__(
         self, reason: str, source_id: str | None = None, *,
@@ -388,7 +392,7 @@ class ReportTaskService:
     def _call_model(operation: Callable, *args) -> object:
         try:
             return operation(*args)
-        except ReportStepBlocked:
+        except (ReportStepBlocked, ReportDelegationBusy):
             raise
         except Exception as exc:
             raise ReportStepBlocked("model_failed") from exc

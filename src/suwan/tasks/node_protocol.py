@@ -1,4 +1,4 @@
-"""Paired loopback transport for task coordination and optional replica reads."""
+"""Paired loopback or TLS transport for task coordination and replica reads."""
 
 from __future__ import annotations
 
@@ -6,8 +6,9 @@ from base64 import b64decode, b64encode
 from binascii import Error as Base64Error
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
-from http.client import HTTPConnection, HTTPException
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import IPv4Address, IPv6Address, ip_address
 import json
 import math
 import re
@@ -15,6 +16,7 @@ from secrets import compare_digest
 import socket
 from socketserver import TCPServer
 import sqlite3
+import ssl
 from typing import Any
 
 from suwan.tasks.node_store import (
@@ -38,6 +40,7 @@ from suwan.tasks.replica_store import (
 
 
 _HOST = "127.0.0.1"
+_DNS_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 _VERSION = 1
 _CAPABILITY = "report-fixture-v1"
 _LIMIT = 256 * 1024
@@ -109,6 +112,30 @@ def _identifier(value: object) -> bool:
 
 def _token(value: object) -> bool:
     return isinstance(value, str) and 0 < len(value) <= 256 and all(33 <= ord(char) <= 126 for char in value)
+
+
+def _address(host: str, *, listener: bool) -> IPv4Address | IPv6Address | None:
+    if not isinstance(host, str) or not host or len(host) > 253:
+        raise ValueError("invalid node host")
+    try:
+        address = ip_address(host)
+    except ValueError as exc:
+        if listener or not all(_DNS_LABEL.fullmatch(label) for label in host.removesuffix(".").split(".")):
+            raise ValueError("invalid node host") from exc
+        return None
+    if address.is_unspecified or address.is_multicast:
+        raise ValueError("a node host must identify one endpoint")
+    return address
+
+
+def _secure_context(context: ssl.SSLContext, *, client: bool) -> None:
+    if not isinstance(context, ssl.SSLContext) or context.minimum_version < ssl.TLSVersion.TLSv1_2:
+        raise ValueError("node transport requires TLS 1.2 or newer")
+    if client:
+        if not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED:
+            raise ValueError("node client requires a verified certificate and hostname")
+    elif context.protocol != ssl.PROTOCOL_TLS_SERVER:
+        raise ValueError("a server-side TLS context is required")
 
 
 def _integer(value: object, lower: int, upper: int = _MAX_SEQUENCE) -> bool:
@@ -297,10 +324,11 @@ class _Coordinator:
         self, store: NodeTaskStore, agent_id: str, node_tokens: dict[str, str], lease_seconds: float,
         replica: ReplicaStore | None = None,
         replica_claim_guard: Callable[[dict], AbstractContextManager[bool]] | None = None,
+        authorize: Callable[[str, str], AbstractContextManager[bool]] | None = None,
     ) -> None:
         tokens = dict(node_tokens)
         if (
-            not _identifier(agent_id) or not tokens
+            not _identifier(agent_id) or (not tokens if authorize is None else tokens or not callable(authorize))
             or any(not _identifier(node_id) or not _token(token) for node_id, token in tokens.items())
             or len(set(tokens.values())) != len(tokens)
             or type(lease_seconds) not in (int, float) or not MIN_LEASE_SECONDS <= lease_seconds <= MAX_LEASE_SECONDS
@@ -312,6 +340,7 @@ class _Coordinator:
         self.lease_seconds = lease_seconds
         self.replica = replica
         self.replica_claim_guard = replica_claim_guard
+        self.authorize = authorize
 
     def execute(self, operation: str, request: dict, token: str) -> Any:
         fields = _BODY_FIELDS.get(operation)
@@ -322,12 +351,19 @@ class _Coordinator:
         node_id, instance_id = request["node_id"], request["instance_id"]
         if not _identifier(node_id) or not _identifier(instance_id):
             raise NodeProtocolError("invalid_request")
-        expected_token = self.node_tokens.get(node_id)
-        if (
-            request["agent_id"] != self.agent_id or expected_token is None or not _token(token)
-            or not compare_digest(expected_token, token)
-        ):
+        if request["agent_id"] != self.agent_id or not _token(token):
             raise NodeProtocolError("not_paired")
+        if self.authorize is None:
+            expected_token = self.node_tokens.get(node_id)
+            guard = nullcontext(expected_token is not None and compare_digest(expected_token, token))
+        else:
+            guard = self.authorize(node_id, token)
+        with guard as permitted:
+            if not permitted:
+                raise NodeProtocolError("not_paired")
+            return self._execute_paired(operation, request, node_id, instance_id)
+
+    def _execute_paired(self, operation: str, request: dict, node_id: str, instance_id: str) -> Any:
         if not _integer(request["protocol_version"], _VERSION, _VERSION) or request["capability"] != _CAPABILITY:
             raise NodeProtocolError("protocol_mismatch")
         if operation == "handshake":
@@ -500,15 +536,20 @@ class _NodeServer(ThreadingHTTPServer):
     allow_reuse_port = False
     request_queue_size = 8
 
-    def __init__(self, coordinator: _Coordinator, port: int) -> None:
+    def __init__(
+        self, coordinator: _Coordinator, host: str, port: int,
+        address: IPv4Address | IPv6Address, tls_context: ssl.SSLContext | None,
+    ) -> None:
         self.coordinator = coordinator
-        super().__init__((_HOST, port), _NodeHandler)
+        self._tls_context = tls_context
+        self.address_family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
+        super().__init__((host, port), _NodeHandler)
 
     def server_bind(self) -> None:
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         TCPServer.server_bind(self)
-        self.server_name = _HOST
+        self.server_name = self.server_address[0]
         self.server_port = self.server_address[1]
 
     def get_request(self):
@@ -516,16 +557,37 @@ class _NodeServer(ThreadingHTTPServer):
         connection.settimeout(5.0)
         return connection, address
 
+    def finish_request(self, request, client_address) -> None:
+        if self._tls_context is None:
+            super().finish_request(request, client_address)
+            return
+        # The request thread performs the handshake so a slow peer cannot stop the listener.
+        try:
+            encrypted = self._tls_context.wrap_socket(request, server_side=True)
+        except OSError:
+            return
+        with encrypted:
+            super().finish_request(encrypted, client_address)
+
 
 def create_node_server(
     store: NodeTaskStore, *, agent_id: str, node_tokens: dict[str, str], port: int = 0, lease_seconds: float = 10.0,
     replica: ReplicaStore | None = None,
     replica_claim_guard: Callable[[dict], AbstractContextManager[bool]] | None = None,
+    host: str = _HOST,
+    tls_context: ssl.SSLContext | None = None,
+    authorize: Callable[[str, str], AbstractContextManager[bool]] | None = None,
 ) -> ThreadingHTTPServer:
-    """Bind only the IPv4 loopback address. The caller owns the server lifetime."""
+    """Bind an explicit address. Only a loopback listener can use plaintext."""
     if not _integer(port, 0, 65535):
         raise ValueError("invalid P2 coordinator port")
-    return _NodeServer(_Coordinator(store, agent_id, node_tokens, lease_seconds, replica, replica_claim_guard), port)
+    address = _address(host, listener=True)
+    if tls_context is not None:
+        _secure_context(tls_context, client=False)
+    elif not address.is_loopback:
+        raise ValueError("non-loopback listeners require TLS")
+    coordinator = _Coordinator(store, agent_id, node_tokens, lease_seconds, replica, replica_claim_guard, authorize)
+    return _NodeServer(coordinator, host, port, address, tls_context)
 
 
 class NodeClient:
@@ -533,13 +595,21 @@ class NodeClient:
 
     def __init__(
         self, port: int, *, agent_id: str, node_id: str, instance_id: str, token: str, timeout: float = 2.0,
+        host: str = _HOST, tls_context: ssl.SSLContext | None = None,
     ) -> None:
         if (
             not _integer(port, 1, 65535) or not _token(token)
             or type(timeout) not in (int, float) or not 0 < timeout < math.inf
         ):
             raise ValueError("invalid P2 client configuration")
+        address = _address(host, listener=False)
+        if tls_context is not None:
+            _secure_context(tls_context, client=True)
+        elif address is None or not address.is_loopback:
+            raise ValueError("non-loopback connections require TLS")
         self._port = port
+        self._host = host
+        self._tls_context = tls_context
         self._timeout = timeout
         self._identity = _identity(agent_id, node_id, instance_id)
         self._token = token
@@ -551,7 +621,11 @@ class NodeClient:
             raise NodeProtocolError("invalid_request") from exc
         if len(request) > _LIMIT:
             raise NodeProtocolError("request_too_large")
-        connection = HTTPConnection(_HOST, self._port, timeout=self._timeout)
+        if self._tls_context is None:
+            connection = HTTPConnection(self._host, self._port, timeout=self._timeout)
+        else:
+            _secure_context(self._tls_context, client=True)
+            connection = HTTPSConnection(self._host, self._port, timeout=self._timeout, context=self._tls_context)
         connected = False
         try:
             connection.connect()
@@ -568,6 +642,8 @@ class NodeClient:
                 status = response.status
         except TimeoutError as exc:
             raise NodeProtocolError("transport_timeout" if connected else "connection_unavailable") from exc
+        except ssl.SSLCertVerificationError as exc:
+            raise NodeProtocolError("tls_verification_failed") from exc
         except OSError as exc:
             if not connected and isinstance(exc, ConnectionRefusedError):
                 raise

@@ -22,6 +22,7 @@ from scripts.acceptance_p2 import (
     _guard_local_testing, _processor, _validate_result, _worker,
 )
 from suwan.services.report_replication import (
+    local_report_status,
     publish_checkpoint, publish_report_artifact, replicated_input, restore_report_artifact,
 )
 from suwan.tasks.replica_store import ReplicaConflictError, ReplicaIntegrityError, ReplicaStore
@@ -72,6 +73,15 @@ class _P3ReportRun(_ReportRun):
         self._artifact_thread = None
         self._artifact_lock = Lock()
         self._artifact_reason = None
+        self._cancel_thread = None
+        self._cancel_lock = Lock()
+        self.cancellation_pending = False
+
+    def recover(self):
+        super().recover()
+        saved = self._saved_task()
+        if saved is not None and saved["state"] == "cancelled":
+            self._reconcile_cancel(saved["id"])
 
     def _attached_event(self, key, version, row):
         if row is None:
@@ -112,11 +122,44 @@ class _P3ReportRun(_ReportRun):
             yield active
 
     def cancel(self, task_id):
-        step = self._active_step(task_id)
         cancelled = super().cancel(task_id)
-        if cancelled and step is not None and step["kind"] != "publish":
-            self.store.cancel(_delegation_key(task_id, step))
+        if cancelled or self.reports.get(task_id)["state"] == "cancelled":
+            self._reconcile_cancel(task_id)
         return cancelled
+
+    def _cancel_delegations(self, task_id):
+        # The cancelled report and its claimed events are the durable cleanup record.
+        # The delegation guard prevents any later enqueue for this report.
+        for event in self.reports.events(task_id):
+            if event["event"] == "claimed":
+                key = _delegation_key(task_id, {"id": event["step_id"], "attempt": event["attempt"]})
+                work = self.store.get(key)
+                if work is not None and work["state"] in {"ready", "leased"}:
+                    self.store.cancel(key)
+
+    def _reconcile_cancel(self, task_id):
+        with self._cancel_lock:
+            if self._cancel_thread is not None and self._cancel_thread.is_alive():
+                return
+            try:
+                self._cancel_delegations(task_id)
+            except sqlite3.Error:
+                self.cancellation_pending = True
+                self._cancel_thread = Thread(target=self._retry_cancel, args=(task_id,), daemon=True)
+                self._cancel_thread.start()
+            else:
+                self.cancellation_pending = False
+
+    def _retry_cancel(self, task_id):
+        delay = 0.1
+        while not self.stop.wait(delay):
+            try:
+                self._cancel_delegations(task_id)
+            except sqlite3.Error:
+                delay = min(delay * 2, 2.0)
+            else:
+                self.cancellation_pending = False
+                return
 
     def _report_published(self, task):
         with self._artifact_lock:
@@ -143,22 +186,28 @@ class _P3ReportRun(_ReportRun):
                 self._artifact_reason = None
                 return
 
-    def _resume_previous_failure(self, task):
-        """Offer explicit recovery of a report cancelled by the old split-restore bug."""
+    def _reattach(self, task_id):
+        if super()._reattach(task_id):
+            return True
+        task = self.reports.get(task_id)
         if (task["state"], task["reason"]) != ("paused", "model_failed"):
-            return
+            return False
         step = next((row for row in self.reports.steps(task["id"]) if row["state"] != "completed"), None)
         if step is None or step["state"] != "pending" or step["attempt"] < 1:
-            return
+            return False
         key = _delegation_key(task["id"], step)
         row = self.store.get(key)
-        if row is not None and row["state"] == "cancelled":
-            self._attached_event(key, row["version"], row)
-            self.reports.resume(task["id"])
+        if row is None or row["state"] not in {"ready", "leased", "succeeded", "cancelled"}:
+            return False
+        version = next((event["revision"] for event in reversed(self.reports.events(task_id))
+                        if event["event"] == "claimed" and event["step_id"] == step["id"]
+                        and event["attempt"] == step["attempt"]), None)
+        self._attached_event(key, version, row)
+        if row["state"] == "cancelled":
+            return self.reports.resume(task_id)
+        return self.reports.reattach_waiting_delegation(task_id, verified_step=(step["id"], step["attempt"]))
 
     def start(self):
-        if task := self._saved_task():
-            self._resume_previous_failure(task)
         task_id = super().start()
         task = self.reports.get(task_id)
         if task["state"] == "succeeded":
@@ -167,13 +216,15 @@ class _P3ReportRun(_ReportRun):
 
     def status(self, task_id):
         report = super().status(task_id)
-        if self.error == ReplicaRecoveryRequired.__name__ and report["state"] == "interrupted":
-            return {**report, "reason": "p3_replica_recovery_required"}
+        if report["state"] == "cancelled" and self.cancellation_pending:
+            report["delegation_cleanup"] = "pending"
+        if self.error == ReplicaRecoveryRequired.__name__ and report["state"] in {"interrupted", "paused"}:
+            return {**report, "state": "interrupted", "reason": "p3_replica_recovery_required"}
         if report["state"] == "succeeded":
             artifact = self.replica.latest(task_id, "artifact")
             published = artifact is not None and not self.replica.missing(artifact)
             report["replica_status"] = "announced" if published else "awaiting_artifact_registration"
-            report["local_artifact_status"] = "available" if Path(report["artifact"]["path"]).is_file() else "missing"
+            report["local_artifact_status"] = local_report_status(task_id, report["artifact"], self.service.output_dir)
             if not published and self._artifact_reason is not None:
                 report["replica_reason"] = self._artifact_reason
         return report
@@ -182,6 +233,8 @@ class _P3ReportRun(_ReportRun):
         super().close()
         if self._artifact_thread is not None:
             self._artifact_thread.join(3)
+        if self._cancel_thread is not None:
+            self._cancel_thread.join(3)
 
 
 class _ReplicaNode:
@@ -206,6 +259,13 @@ class _ReplicaNode:
                 return {"status": "incompatible_checkpoint", "missing": [], "reason": str(exc)}
         return {"status": "objects_verified", "missing": []}
 
+    def restore(self, seq):
+        status = self._status(seq)
+        if status["status"] != "objects_verified":
+            return {"path": None, **status}
+        path = restore_report_artifact(self.local, self.local.event(seq), self.folder / "restored")
+        return {"path": str(path), "status": "restored"}
+
     def handle(self, action, request, worker):
         local = self.local
         if action == "sync":
@@ -226,11 +286,7 @@ class _ReplicaNode:
                     **self._status(request["seq"])}
         if action == "restore":
             sync_events(self.client, local, limit=1)
-            status = self._status(request["seq"])
-            if status["status"] != "objects_verified":
-                return {"path": None, **status}
-            path = restore_report_artifact(local, local.event(request["seq"]), self.folder / "restored")
-            return {"path": str(path), "status": "restored"}
+            return self.restore(request["seq"])
         if action == "claim":
             sync_events(self.client, local, limit=1)
             status = self._status(request["checkpoint_seq"])

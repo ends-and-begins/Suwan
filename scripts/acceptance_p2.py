@@ -31,7 +31,8 @@ from scripts._report_fixture import (
 from suwan.adapters.artifacts import publish_artifact
 from suwan.instance_lock import InstanceAlreadyRunningError, InstanceLock
 from suwan.services.report_task import (
-    ReportChunk, ReportStepBlocked, ReportTaskService, _findings, _requested_headcount_conflicts, _summary,
+    ReportChunk, ReportDelegationBusy, ReportStepBlocked, ReportTaskService, _findings,
+    _requested_headcount_conflicts, _summary,
 )
 from suwan.tasks.node_protocol import NodeClient, NodeProtocolError, create_node_server
 from suwan.tasks.node_store import NodeTaskStore
@@ -146,6 +147,10 @@ def _delegation_key(task_id: str, step: dict) -> str:
     return f"report:{task_id}:{step['id']}:{step['attempt']}"
 
 
+def _is_storage_busy(exc: sqlite3.Error) -> bool:
+    return (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
 class _DelegatedFixtureModel:
     def __init__(self, store: NodeTaskStore, task_id: str, version: int, stop: threading.Event,
                  validate_result=_validate_result):
@@ -163,10 +168,15 @@ class _DelegatedFixtureModel:
 
     def _wait_for_result(self, payload: dict):
         while not self.stop.is_set():
-            if not self._delegation_active():
-                self.store.cancel(self.task_id)
-                raise CancelledError
-            row = self.store.get(self.task_id)
+            try:
+                if not self._delegation_active():
+                    self.store.cancel(self.task_id)
+                    raise CancelledError
+                row = self.store.get(self.task_id)
+            except sqlite3.OperationalError as exc:
+                if _is_storage_busy(exc):
+                    raise ReportDelegationBusy from exc
+                raise
             if row is not None and row["state"] == "succeeded":
                 try:
                     self.validate_result(payload, row["result"])
@@ -196,6 +206,7 @@ class _ReportRun:
         self.service = ReportTaskService(self.reports, folder / "reports")
         self.thread = None
         self.error = None
+        self.waiting_for_storage = False
 
     def _saved_task(self) -> dict | None:
         return next((task for task in self.reports.list_tasks()
@@ -235,7 +246,7 @@ class _ReportRun:
         if self.thread is not None and self.thread.is_alive():
             return
         state = self.reports.get(task_id)
-        if state["state"] not in {"ready", "running"} and not self.reports.reattach_waiting_delegation(task_id):
+        if state["state"] not in {"ready", "running", "paused"}:
             return
         self.error = None
         self.thread = threading.Thread(target=self._execute, args=(task_id,), daemon=True)
@@ -247,39 +258,64 @@ class _ReportRun:
             version = next(event["revision"] for event in reversed(self.reports.events(task_id))
                            if event["event"] == "claimed" and event["step_id"] == step["id"]
                            and event["attempt"] == step["attempt"])
-            return self._model(task, step, version)
+            model = self._model(task, step, version)
+            self.waiting_for_storage = False
+            return model
 
         try:
+            backoff = 0.1
             while not self.stop.is_set():
-                state = self.reports.get(task_id)["state"]
-                if state == "ready":
-                    step = self.reports.claim(task_id)
-                elif state == "running":
-                    step = self._active_step(task_id)
-                    if step is None:
-                        self.reports.recover_interrupted(task_id, reason="task_integrity")
+                try:
+                    if not self._run_step(task_id, delegate):
                         return
-                else:
-                    return
-                if step is None:
-                    return
-                outcome = self.service.advance(task_id, model_for_step=delegate, claimed_step=step)
-                if outcome["state"] == "succeeded":
-                    self._report_published(outcome)
-                if step["kind"] != "publish" and outcome["state"] not in {"running", "ready"}:
-                    # A local source/validation failure must also stop its uncommitted delegate.
-                    self.store.cancel(_delegation_key(task_id, step))
+                except (ReportDelegationBusy, sqlite3.OperationalError) as exc:
+                    if isinstance(exc, sqlite3.OperationalError) and not _is_storage_busy(exc):
+                        raise
+                    self.waiting_for_storage = True
+                    self.stop.wait(backoff)
+                    backoff = min(2.0, backoff * 2)
+                    continue
+                self.waiting_for_storage = False
+                backoff = 0.1
         except CancelledError:
             return
         except Exception as exc:
             # The durable attempts remain available for a subsequent report-start.
             self.error = type(exc).__name__
+        finally:
+            self.waiting_for_storage = False
+
+    def _reattach(self, task_id: str) -> bool:
+        return self.reports.reattach_waiting_delegation(task_id)
+
+    def _run_step(self, task_id: str, delegate) -> bool:
+        state = self.reports.get(task_id)["state"]
+        if state == "paused":
+            return self._reattach(task_id)
+        if state == "ready":
+            step = self.reports.claim(task_id)
+        elif state == "running":
+            step = self._active_step(task_id)
+            if step is None:
+                self.reports.recover_interrupted(task_id, reason="task_integrity")
+        else:
+            return False
+        if step is None:
+            return False
+        outcome = self.service.advance(task_id, model_for_step=delegate, claimed_step=step)
+        if outcome["state"] == "succeeded":
+            self._report_published(outcome)
+        if step["kind"] != "publish" and outcome["state"] not in {"running", "ready"}:
+            self.store.cancel(_delegation_key(task_id, step))
+        return True
 
     def status(self, task_id: str) -> dict:
         state = self.reports.get(task_id)
         report = {"state": state["state"], "reason": state["reason"], "artifact": state["artifact"]}
         if self.error and state["state"] in {"ready", "running"}:
             return {**report, "state": "interrupted", "reason": "p2_recovery_required"}
+        if self.waiting_for_storage:
+            return {**report, "execution_status": "waiting_for_storage"}
         if state["state"] == "running" and (step := self._active_step(task_id)) and step["kind"] != "publish":
             row = self.store.get(_delegation_key(task_id, step))
             if row is None or row["state"] == "ready" or (row["state"] == "leased" and not row["lease_active"]):

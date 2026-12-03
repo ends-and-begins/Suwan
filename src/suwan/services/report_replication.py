@@ -313,6 +313,37 @@ def _report_bytes(raw: bytes) -> bytes:
     return raw
 
 
+def _read_local_report(expected: Path, digest: str) -> bytes:
+    info = expected.stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode) or expected.is_junction():
+        raise ValueError("registered report must be a regular file")
+    with expected.open("rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise ValueError("registered report changed before it was opened")
+        raw = _report_bytes(stream.read(_MAX_ARTIFACT_BYTES + 1))
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("registered report does not match its receipt")
+    return raw
+
+
+def local_report_status(task_id: str, receipt: dict, output_dir: Path) -> str:
+    """Check the original receipt independently of the availability of its replica."""
+    if not isinstance(receipt, dict):
+        return "changed"
+    try:
+        expected = _report_folder(output_dir) / _report_name(_task_id(task_id))
+        if receipt.get("path") != str(expected):
+            return "changed"
+        _read_local_report(expected, _sha(receipt.get("sha256")))
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "unreadable"
+    except (TypeError, ValueError):
+        return "changed"
+    return "available"
+
+
 def publish_report_artifact(replica: ReplicaStore, task: dict, expected_output_dir: Path) -> dict:
     """Export an already registered P1 report with its checked bytes."""
     task_id = _task_id(task.get("id"))
@@ -339,15 +370,7 @@ def publish_report_artifact(replica: ReplicaStore, task: dict, expected_output_d
     if saved is not None:
         _report_bytes(saved)
         return previous if same_event else replica.append(key, task_id, "artifact", payload, [digest])
-    info = expected.stat(follow_symlinks=False)
-    if not stat.S_ISREG(info.st_mode) or expected.is_junction():
-        raise ValueError("registered report must be a regular file")
-    with expected.open("rb") as stream:
-        if not os.path.samestat(info, os.fstat(stream.fileno())):
-            raise ValueError("registered report changed before it was opened")
-        raw = _report_bytes(stream.read(_MAX_ARTIFACT_BYTES + 1))
-    if hashlib.sha256(raw).hexdigest() != digest:
-        raise ValueError("registered report does not match its receipt")
+    raw = _read_local_report(expected, digest)
     replica.put_blob(raw, digest)
     return replica.append(key, task_id, "artifact", payload, [digest])
 
