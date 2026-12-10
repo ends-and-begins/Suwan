@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -166,9 +166,12 @@ def _same_legacy_sources(saved: str, sources: Sequence[dict[str, Any]]) -> bool:
 class ReportTaskStore:
     """Own report state, while the service owns source validation and execution."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(
+        self, path: str | Path, *, write_guard: Callable[[], AbstractContextManager] | None = None,
+    ) -> None:
         self.path = Path(path).resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._write_guard = nullcontext if write_guard is None else write_guard
         with self._database(write=True) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, 1, 2, _SCHEMA_VERSION):
@@ -200,21 +203,22 @@ class ReportTaskStore:
 
     @contextmanager
     def _database(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
-        db = sqlite3.connect(self.path, isolation_level=None)
-        db.row_factory = sqlite3.Row
-        try:
-            db.execute("PRAGMA foreign_keys = ON")
-            if write:
-                db.execute("BEGIN IMMEDIATE")
-            yield db
-            if write:
-                db.commit()
-        except BaseException:
-            if db.in_transaction:
-                db.rollback()
-            raise
-        finally:
-            db.close()
+        with (self._write_guard() if write else nullcontext()):
+            db = sqlite3.connect(self.path, isolation_level=None)
+            db.row_factory = sqlite3.Row
+            try:
+                db.execute("PRAGMA foreign_keys = ON")
+                if write:
+                    db.execute("BEGIN IMMEDIATE")
+                yield db
+                if write:
+                    db.commit()
+            except BaseException:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+            finally:
+                db.close()
 
     @staticmethod
     def _task(db: sqlite3.Connection, task_id: str) -> sqlite3.Row:
@@ -446,9 +450,10 @@ class ReportTaskStore:
             self._transition(db, task_id, "paused", "paused", reason=reason, source_id=source_id)
             return True
 
-    def resume(self, task_id: str) -> bool:
+    def resume(self, task_id: str, *, expected_revision: int | None = None) -> bool:
         with self._database(write=True) as db:
-            if self._task(db, task_id)["state"] != "paused":
+            task = self._task(db, task_id)
+            if task["state"] != "paused" or (expected_revision is not None and task["revision"] != expected_revision):
                 return False
             self._transition(db, task_id, "ready", "resumed")
             return True

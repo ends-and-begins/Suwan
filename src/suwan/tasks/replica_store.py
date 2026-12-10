@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -241,9 +241,12 @@ def _insert_event(db: sqlite3.Connection, event: dict, encoded: str, previous: s
 class ReplicaStore:
     """Append on the coordinator, apply at the replica, and verify objects locally."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(
+        self, path: str | Path, *, write_guard: Callable[[], AbstractContextManager] | None = None,
+    ) -> None:
         self.path = Path(path).resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._write_guard = nullcontext if write_guard is None else write_guard
         with self._database(write=True) as db:
             app_id = db.execute("PRAGMA application_id").fetchone()[0]
             version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -269,21 +272,22 @@ class ReplicaStore:
 
     @contextmanager
     def _database(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
-        db = sqlite3.connect(self.path, isolation_level=None, timeout=1.0)
-        db.row_factory = sqlite3.Row
-        try:
-            db.execute("PRAGMA foreign_keys = ON")
-            if write:
-                db.execute("BEGIN IMMEDIATE")
-            yield db
-            if write:
-                db.commit()
-        except BaseException:
-            if db.in_transaction:
-                db.rollback()
-            raise
-        finally:
-            db.close()
+        with (self._write_guard() if write else nullcontext()):
+            db = sqlite3.connect(self.path, isolation_level=None, timeout=1.0)
+            db.row_factory = sqlite3.Row
+            try:
+                db.execute("PRAGMA foreign_keys = ON")
+                if write:
+                    db.execute("BEGIN IMMEDIATE")
+                yield db
+                if write:
+                    db.commit()
+            except BaseException:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+            finally:
+                db.close()
 
     @property
     def cursor(self) -> int:

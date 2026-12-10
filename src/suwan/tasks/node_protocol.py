@@ -19,6 +19,7 @@ import sqlite3
 import ssl
 from typing import Any
 
+from suwan.tasks.authority import AuthorityError
 from suwan.tasks.node_store import (
     MAX_LEASE_SECONDS,
     MIN_LEASE_SECONDS,
@@ -68,6 +69,7 @@ _BODY_FIELDS = {
     "handshake": frozenset(),
     "claim": frozenset(),
     "renew": _LEASE_FIELDS,
+    "lease-status": _LEASE_FIELDS,
     "submit": _LEASE_FIELDS | {"result"},
     "fail": _LEASE_FIELDS | {"reason", "retryable"},
     "events": frozenset({"after", "limit"}),
@@ -77,6 +79,7 @@ _BODY_FIELDS = {
     "replica-object": frozenset({"sha256", "offset"}),
     "replica-claim": frozenset({"checkpoint_seq"}),
 }
+_MUTATIONS = frozenset({"claim", "replica-claim", "renew", "submit", "fail"})
 _ERROR_STATUS = {
     "invalid_request": 400,
     "invalid_result": 422,
@@ -94,6 +97,8 @@ _ERROR_STATUS = {
     "response_too_large": 413,
     "storage_busy": 503,
     "storage_unavailable": 503,
+    "authority_stale": 409,
+    "authority_unavailable": 503,
 }
 
 
@@ -325,6 +330,7 @@ class _Coordinator:
         replica: ReplicaStore | None = None,
         replica_claim_guard: Callable[[dict], AbstractContextManager[bool]] | None = None,
         authorize: Callable[[str, str], AbstractContextManager[bool]] | None = None,
+        write_guard: Callable[[], AbstractContextManager[None]] | None = None,
     ) -> None:
         tokens = dict(node_tokens)
         if (
@@ -341,6 +347,7 @@ class _Coordinator:
         self.replica = replica
         self.replica_claim_guard = replica_claim_guard
         self.authorize = authorize
+        self.write_guard = write_guard
 
     def execute(self, operation: str, request: dict, token: str) -> Any:
         fields = _BODY_FIELDS.get(operation)
@@ -358,7 +365,10 @@ class _Coordinator:
             guard = nullcontext(expected_token is not None and compare_digest(expected_token, token))
         else:
             guard = self.authorize(node_id, token)
-        with guard as permitted:
+        admission = self.write_guard() if self.write_guard is not None and operation in _MUTATIONS else nullcontext()
+        # Admission comes before the pairing read guard. Pairing changes take
+        # the same lock order, and a stale lease cannot bypass epoch checking.
+        with admission, guard as permitted:
             if not permitted:
                 raise NodeProtocolError("not_paired")
             return self._execute_paired(operation, request, node_id, instance_id)
@@ -399,6 +409,11 @@ class _Coordinator:
             return _replica_chunk(self.replica, sha, offset)
         task_id, version, generation = _lease(request)
         lease = (task_id, version, node_id, instance_id, generation)
+        if operation == "lease-status":
+            work = self.store.get(task_id)
+            return work is not None and work["lease_active"] and (
+                work["version"], work["node_id"], work["instance_id"], work["generation"]
+            ) == (version, node_id, instance_id, generation)
         if operation == "renew":
             return self._lease_action(lease, lambda: self.store.renew(*lease, self.lease_seconds))
         if operation == "fail":
@@ -497,6 +512,8 @@ class _NodeHandler(BaseHTTPRequestHandler):
             if exc.sequence is not None:
                 error["sequence"] = exc.sequence
             self._send(_ERROR_STATUS[exc.code], _json_bytes(error))
+        except AuthorityError as exc:
+            self._send(_ERROR_STATUS[exc.code], _json_bytes({"error": exc.code}))
         except ReplicaIntegrityError:
             self._send(_ERROR_STATUS["replica_integrity"], b'{"error":"replica_integrity"}')
         except (TypeError, ValueError, RecursionError):
@@ -577,6 +594,7 @@ def create_node_server(
     host: str = _HOST,
     tls_context: ssl.SSLContext | None = None,
     authorize: Callable[[str, str], AbstractContextManager[bool]] | None = None,
+    write_guard: Callable[[], AbstractContextManager[None]] | None = None,
 ) -> ThreadingHTTPServer:
     """Bind an explicit address. Only a loopback listener can use plaintext."""
     if not _integer(port, 0, 65535):
@@ -586,7 +604,8 @@ def create_node_server(
         _secure_context(tls_context, client=False)
     elif not address.is_loopback:
         raise ValueError("non-loopback listeners require TLS")
-    coordinator = _Coordinator(store, agent_id, node_tokens, lease_seconds, replica, replica_claim_guard, authorize)
+    coordinator = _Coordinator(store, agent_id, node_tokens, lease_seconds, replica, replica_claim_guard, authorize,
+                               write_guard)
     return _NodeServer(coordinator, host, port, address, tls_context)
 
 
@@ -717,6 +736,9 @@ class NodeClient:
 
     def renew(self, task: dict) -> bool:
         return self._accepted("renew", task)
+
+    def lease_active(self, task: dict) -> bool:
+        return self._accepted("lease-status", task)
 
     def submit(self, task: dict, result: dict) -> bool:
         try:

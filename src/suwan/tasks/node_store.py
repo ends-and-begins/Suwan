@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 import json
 import math
 from pathlib import Path
@@ -150,6 +150,7 @@ class NodeTaskStore:
         monotonic_ns: Callable[[], int] = time.monotonic_ns,
         result_validator: Callable[[dict, dict], None] | None = None,
         busy_timeout: float = 0.1,
+        write_guard: Callable[[], AbstractContextManager] | None = None,
     ) -> None:
         self.path = Path(path).resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -157,6 +158,7 @@ class NodeTaskStore:
         self._monotonic_ns = monotonic_ns
         self._result_validator = result_validator
         self._busy_timeout = busy_timeout
+        self._write_guard = nullcontext if write_guard is None else write_guard
         with self._database(write=True) as db:
             application_id = db.execute("PRAGMA application_id").fetchone()[0]
             version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -205,21 +207,22 @@ class NodeTaskStore:
 
     @contextmanager
     def _database(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
-        db = sqlite3.connect(self.path, isolation_level=None, timeout=self._busy_timeout)
-        db.row_factory = sqlite3.Row
-        try:
-            db.execute("PRAGMA foreign_keys = ON")
-            if write:
-                db.execute("BEGIN IMMEDIATE")
-            yield db
-            if write:
-                db.commit()
-        except BaseException:
-            if db.in_transaction:
-                db.rollback()
-            raise
-        finally:
-            db.close()
+        with (self._write_guard() if write else nullcontext()):
+            db = sqlite3.connect(self.path, isolation_level=None, timeout=self._busy_timeout)
+            db.row_factory = sqlite3.Row
+            try:
+                db.execute("PRAGMA foreign_keys = ON")
+                if write:
+                    db.execute("BEGIN IMMEDIATE")
+                yield db
+                if write:
+                    db.commit()
+            except BaseException:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+            finally:
+                db.close()
 
     def _tick(self) -> int:
         tick = self._monotonic_ns()

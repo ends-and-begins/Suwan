@@ -30,10 +30,10 @@ _PILOT = [
 
 
 class _Console:
-    def __init__(self, stack, home, *args):
+    def __init__(self, stack, home, *args, launcher=_PILOT):
         self._lines = Queue()
         self.process = subprocess.Popen(
-            [*_PILOT, *map(str, args)], cwd=ROOT, env=isolated_environment(home),
+            [*launcher, *map(str, args)], cwd=ROOT, env=isolated_environment(home),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
         )
         stack.callback(self.close)
@@ -76,9 +76,9 @@ class _Console:
             pipe.close()
 
 
-def _command(home, *args, expected_exit=0):
+def _command(home, *args, expected_exit=0, launcher=_PILOT):
     run = subprocess.run(
-        [*_PILOT, *map(str, args)], cwd=ROOT, env=isolated_environment(home), stdin=subprocess.DEVNULL,
+        [*launcher, *map(str, args)], cwd=ROOT, env=isolated_environment(home), stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", timeout=15,
     )
     if run.returncode != expected_exit:

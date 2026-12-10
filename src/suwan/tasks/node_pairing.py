@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager, suppress
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext, suppress
 from hashlib import sha256
 import math
 import os
@@ -53,10 +53,12 @@ class NodePairingStore:
     """Authorize requests against the current local pairing record."""
 
     def __init__(self, path: str | Path, *, clock: Callable[[], float] = time.time,
-                 monotonic: Callable[[], float] = time.monotonic) -> None:
+                 monotonic: Callable[[], float] = time.monotonic,
+                 write_guard: Callable[[], AbstractContextManager[None]] | None = None) -> None:
         self.path = Path(os.path.abspath(path))
         self._clock = clock
         self._monotonic = monotonic
+        self._write_guard = write_guard or nullcontext
         self._check_paths()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._database(write=True, create=True) as db:
@@ -96,7 +98,8 @@ class NodePairingStore:
                   create: bool = False) -> Iterator[sqlite3.Connection]:
         self._check_paths()
         mode = "rwc" if create else "rw"
-        with closing(sqlite3.connect(f"{self.path.as_uri()}?mode={mode}", uri=True, timeout=5.0)) as db, db:
+        guard = self._write_guard() if write or exclusive else nullcontext()
+        with guard, closing(sqlite3.connect(f"{self.path.as_uri()}?mode={mode}", uri=True, timeout=5.0)) as db, db:
             db.execute("BEGIN EXCLUSIVE" if exclusive else "BEGIN IMMEDIATE" if write else "BEGIN")
             if db.execute("PRAGMA main.journal_mode").fetchone()[0] != "delete":
                 raise ValueError("P4 pairing database requires a rollback journal")

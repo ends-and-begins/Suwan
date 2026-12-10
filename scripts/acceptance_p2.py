@@ -34,6 +34,7 @@ from suwan.services.report_task import (
     ReportChunk, ReportDelegationBusy, ReportStepBlocked, ReportTaskService, _findings,
     _requested_headcount_conflicts, _summary,
 )
+from suwan.tasks.authority import AuthorityError
 from suwan.tasks.node_protocol import NodeClient, NodeProtocolError, create_node_server
 from suwan.tasks.node_store import NodeTaskStore
 from suwan.tasks.node_worker import ReportNodeWorker
@@ -200,13 +201,14 @@ class _DelegatedFixtureModel:
 
 
 class _ReportRun:
-    def __init__(self, folder: Path, store: NodeTaskStore, stop: threading.Event):
+    def __init__(self, folder: Path, store: NodeTaskStore, stop: threading.Event, *, write_guard=None):
         self.folder, self.store, self.stop = folder, store, stop
-        self.reports = ReportTaskStore(folder / "report_tasks.sqlite3")
+        self.reports = ReportTaskStore(folder / "report_tasks.sqlite3", write_guard=write_guard)
         self.service = ReportTaskService(self.reports, folder / "reports")
         self.thread = None
         self.error = None
         self.waiting_for_storage = False
+        self.authority_status = None
 
     def _saved_task(self) -> dict | None:
         return next((task for task in self.reports.list_tasks()
@@ -275,7 +277,15 @@ class _ReportRun:
                     self.stop.wait(backoff)
                     backoff = min(2.0, backoff * 2)
                     continue
+                except AuthorityError as exc:
+                    self.authority_status = exc.code
+                    if exc.code == "authority_stale":
+                        return
+                    self.stop.wait(backoff)
+                    backoff = min(2.0, backoff * 2)
+                    continue
                 self.waiting_for_storage = False
+                self.authority_status = None
                 backoff = 0.1
         except CancelledError:
             return
@@ -312,6 +322,8 @@ class _ReportRun:
     def status(self, task_id: str) -> dict:
         state = self.reports.get(task_id)
         report = {"state": state["state"], "reason": state["reason"], "artifact": state["artifact"]}
+        if self.authority_status and state["state"] in {"ready", "running", "paused"}:
+            return {**report, "execution_status": self.authority_status}
         if self.error and state["state"] in {"ready", "running"}:
             return {**report, "state": "interrupted", "reason": "p2_recovery_required"}
         if self.waiting_for_storage:

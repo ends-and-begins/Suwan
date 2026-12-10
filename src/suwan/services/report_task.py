@@ -16,6 +16,7 @@ from suwan.adapters.artifacts import (
     artifact_digest, publish_artifact, remove_registered_artifact,
 )
 from suwan.context import MAX_PROMPT_CHARS
+from suwan.tasks.authority import AuthorityError
 from suwan.tasks.report_store import ReportTaskStore
 
 _FILE_TYPES = frozenset({".txt", ".md", ".markdown"})
@@ -392,7 +393,7 @@ class ReportTaskService:
     def _call_model(operation: Callable, *args) -> object:
         try:
             return operation(*args)
-        except (ReportStepBlocked, ReportDelegationBusy):
+        except (ReportStepBlocked, ReportDelegationBusy, AuthorityError):
             raise
         except Exception as exc:
             raise ReportStepBlocked("model_failed") from exc

@@ -25,6 +25,7 @@ from suwan.services.report_replication import (
     local_report_status,
     publish_checkpoint, publish_report_artifact, replicated_input, restore_report_artifact,
 )
+from suwan.tasks.authority import AuthorityError
 from suwan.tasks.replica_store import ReplicaConflictError, ReplicaIntegrityError, ReplicaStore
 from suwan.tasks.replica_sync import fetch_objects, sync_events
 
@@ -67,8 +68,8 @@ class _ReplicatedModel(_DelegatedFixtureModel):
 
 
 class _P3ReportRun(_ReportRun):
-    def __init__(self, folder, store, stop, replica):
-        super().__init__(folder, store, stop)
+    def __init__(self, folder, store, stop, replica, *, write_guard=None):
+        super().__init__(folder, store, stop, write_guard=write_guard)
         self.replica = replica
         self._artifact_thread = None
         self._artifact_lock = Lock()
@@ -143,7 +144,7 @@ class _P3ReportRun(_ReportRun):
                 return
             try:
                 self._cancel_delegations(task_id)
-            except sqlite3.Error:
+            except (AuthorityError, sqlite3.Error):
                 self.cancellation_pending = True
                 self._cancel_thread = Thread(target=self._retry_cancel, args=(task_id,), daemon=True)
                 self._cancel_thread.start()
@@ -155,7 +156,9 @@ class _P3ReportRun(_ReportRun):
         while not self.stop.wait(delay):
             try:
                 self._cancel_delegations(task_id)
-            except sqlite3.Error:
+            except (AuthorityError, sqlite3.Error) as exc:
+                if isinstance(exc, AuthorityError) and exc.code == "authority_stale":
+                    return
                 delay = min(delay * 2, 2.0)
             else:
                 self.cancellation_pending = False
@@ -178,6 +181,12 @@ class _P3ReportRun(_ReportRun):
             except ValueError:
                 self._artifact_reason = "artifact_invalid"
                 return
+            except AuthorityError as exc:
+                self._artifact_reason = exc.code
+                if exc.code == "authority_stale":
+                    return
+                self.stop.wait(backoff)
+                backoff = min(backoff * 2, 2.0)
             except (sqlite3.Error, OSError):
                 self._artifact_reason = "artifact_publication_retrying"
                 self.stop.wait(backoff)

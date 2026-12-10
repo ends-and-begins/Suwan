@@ -131,6 +131,17 @@ class ReportNodeWorker:
             self._release("lease_rejected")
         return renewed
 
+    def reconcile_drain(self) -> None:
+        """Drop a lost grant while retaining any unsettled result or failure."""
+        if self._lease is None or self._result is not None or self._failure is not None:
+            return
+        try:
+            active = self._client.lease_active(self._lease)
+        except (OSError, NodeProtocolError):
+            return
+        if not active:
+            self._release("lease_rejected")
+
     def _keep_lease(self, lease: dict[str, Any], stop: Event, lost: Event) -> None:
         interval = self._heartbeat_interval
         lease_seconds = lease.get("lease_seconds")

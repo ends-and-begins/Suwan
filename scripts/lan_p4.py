@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from functools import partial
 import json
 from math import isfinite
@@ -17,6 +18,8 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 
 from scripts.acceptance_p3 import _P3ReportRun, _ReplicaNode, _validate_replicated_result
 from suwan.instance_lock import InstanceLock
+from suwan.services.report_task import ReportStepBlocked
+from suwan.tasks.authority import AuthorityError
 from suwan.tasks.node_pairing import DEFAULT_PAIRING_TTL_SECONDS, NodePairingStore, validate_pairing_request
 from suwan.tasks.node_protocol import NodeClient, NodeProtocolError, create_node_server
 from suwan.tasks.node_store import NodeTaskStore
@@ -28,21 +31,32 @@ _PORT = 8744
 _LEASE_SECONDS = 8
 _PAIRING_DB = "node_pairing.sqlite3"
 _WAITING = {"coordinator_unreachable", "connection_unavailable", "transport_timeout", "transport_interrupted"}
+_P5_WORKSPACE_MARKER = ".suwan-p5"
+
+
+def _p5_managed(path: Path) -> bool:
+    return any((directory / "authority.sqlite3").exists() or (directory / _P5_WORKSPACE_MARKER).exists()
+               for directory in (path, *path.parents))
 
 
 def _reply(value: dict, stream=None) -> None:
     print(json.dumps(value, ensure_ascii=False, allow_nan=False), file=stream, flush=True)
 
 
-def _console(commands) -> None:
+def _console(commands, *, acknowledge_quit: bool = True) -> bool:
     for line in sys.stdin:
         action = line.strip()
         if not action:
             continue
         if action == "quit":
-            _reply({"state": "stopped"})
-            return
+            if acknowledge_quit:
+                _reply({"state": "stopped"})
+            return True
         command = commands.get(action)
+        if command is None and action.startswith("events ") and "events" in commands:
+            _, *arguments = action.split()
+            if len(arguments) == 1 and arguments[0].isascii() and arguments[0].isdecimal() and len(arguments[0]) <= 19:
+                command = partial(commands["events"], int(arguments[0]))
         if command is None:
             _reply({"state": "command_unknown", "commands": sorted([*commands, "quit"])})
             continue
@@ -50,11 +64,15 @@ def _console(commands) -> None:
             result = command()
         except ConnectionRefusedError:
             result = {"state": "waiting_for_coordinator", "reason": "coordinator_unreachable"}
-        except NodeProtocolError as exc:
-            result = {"state": "waiting_for_coordinator" if exc.code in _WAITING else "protocol_error",
-                      "reason": exc.code}
-            if exc.sequence is not None:
-                result["sequence"] = exc.sequence
+        except (AuthorityError, NodeProtocolError) as exc:
+            state = "protocol_error"
+            if exc.code == "authority_unavailable":
+                state = "waiting_for_authority"
+            elif exc.code in _WAITING:
+                state = "waiting_for_coordinator"
+            result = {"state": state, "reason": exc.code}
+            if (sequence := getattr(exc, "sequence", None)) is not None:
+                result["sequence"] = sequence
         except sqlite3.Error as exc:
             code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
             busy = code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
@@ -65,6 +83,7 @@ def _console(commands) -> None:
             _reply({"command": action, "data": result})
         except (TypeError, ValueError, OverflowError, RecursionError):
             _reply({"command": action, "data": {"state": "command_failed", "reason": "invalid_command_response"}})
+    return False
 
 
 def _pair(args) -> int:
@@ -89,13 +108,15 @@ def _server_context(args) -> ssl.SSLContext:
     return context
 
 
-def _queue_events(queue: NodeTaskStore) -> dict:
-    events = queue.events()
+def _queue_events(queue: NodeTaskStore, after: int = 0) -> dict:
+    rows = queue.events(after=after, limit=101)
+    events = rows[:100]
     for row in events:
         times = (row["at"],) if row["expires_at"] is None else (row["at"], row["expires_at"])
         if any(type(value) not in (int, float) or not isfinite(value) for value in times):
             return {"state": "storage_integrity_error", "reason": "invalid_event_timestamp", "sequence": row["seq"]}
-    return {"events": events}
+    return {"events": events, "has_more": len(rows) > len(events),
+            "next_after": events[-1]["seq"] if events else after}
 
 
 def _handshake_wait_reason(client: NodeClient) -> str | None:
@@ -110,19 +131,54 @@ def _handshake_wait_reason(client: NodeClient) -> str | None:
     return None
 
 
-def _serve(args) -> int:
+def _serve(args, *, write_guard=None, instance_dir=None, authority_status=None) -> int:
     context = _server_context(args)
-    with InstanceLock(args.data_dir):
-        pairing = NodePairingStore(args.data_dir / _PAIRING_DB)
-        replica = ReplicaStore(args.data_dir / "replica.sqlite3")
+    authority = write_guard or nullcontext
+    guarded = {"write_guard": write_guard} if write_guard is not None else {}
+    with InstanceLock(instance_dir if instance_dir is not None else args.data_dir):
+        with authority():
+            pairing = NodePairingStore(args.data_dir / _PAIRING_DB, **guarded)
+        replica = ReplicaStore(args.data_dir / "replica.sqlite3", **guarded)
         queue = NodeTaskStore(args.data_dir / "node_tasks.sqlite3",
-                              result_validator=partial(_validate_replicated_result, replica))
+                              result_validator=partial(_validate_replicated_result, replica), **guarded)
         stop = Event()
-        reports = _P3ReportRun(args.data_dir, queue, stop, replica)
+        reports = _P3ReportRun(args.data_dir, queue, stop, replica, **guarded)
+
+        def start():
+            with authority():
+                return {"task_id": reports.start()}
 
         def status():
             report = reports._saved_task()
-            return {"state": "idle"} if report is None else {"task_id": report["id"], **reports.status(report["id"])}
+            result = {"state": "idle"} if report is None else {"task_id": report["id"], **reports.status(report["id"])}
+            if authority_status is not None:
+                try:
+                    result["authority"] = authority_status()
+                except AuthorityError as exc:
+                    result["authority"] = {"writes_available": False, "reason": exc.code}
+                except (sqlite3.Error, OSError):
+                    result["authority"] = {"writes_available": False, "reason": "authority_unavailable"}
+            return result
+
+        def resume():
+            pending = reports._saved_task()
+            if pending is not None and pending["state"] == "paused" and reports.thread is not None:
+                reports.thread.join(0.5)
+            with authority():
+                report = reports._saved_task()
+                if (report is None or report["state"] != "paused"
+                        or report["reason"] not in {"source_unreadable", "source_changed"}):
+                    return {"resumed": False, "reason": "resume_not_applicable"}
+                if reports.thread is not None and reports.thread.is_alive():
+                    return {"resumed": False, "reason": "report_still_stopping"}
+                try:
+                    reports.service._verified_sources(report["sources"])
+                except ReportStepBlocked as exc:
+                    return {"resumed": False, "reason": exc.reason}
+                resumed = reports.reports.resume(report["id"], expected_revision=report["revision"])
+            if resumed:
+                reports._launch(report["id"])
+            return {"resumed": resumed, "task_id": report["id"]}
 
         def cancel():
             report = reports._saved_task()
@@ -134,7 +190,7 @@ def _serve(args) -> int:
         with create_node_server(
             queue, agent_id=args.agent_id, node_tokens={}, port=args.port, lease_seconds=_LEASE_SECONDS,
             replica=replica, replica_claim_guard=reports.claim_guard, host=args.bind,
-            tls_context=context, authorize=pairing.authorize,
+            tls_context=context, authorize=pairing.authorize, **guarded,
         ) as server:
             queue.begin_coordinator_session()
             thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
@@ -143,8 +199,10 @@ def _serve(args) -> int:
                 reports.recover()
                 _reply({"state": "listening", "agent_id": args.agent_id,
                         "bind": args.bind, "port": server.server_address[1]})
-                _console({"start": lambda: {"task_id": reports.start()}, "status": status,
-                          "cancel": cancel, "events": lambda: _queue_events(queue)})
+                commands = {"start": start, "status": status, "cancel": cancel, "events": partial(_queue_events, queue)}
+                if authority_status is not None:
+                    commands["resume"] = resume
+                _console(commands)
             finally:
                 stop.set()
                 server.shutdown()
@@ -153,7 +211,7 @@ def _serve(args) -> int:
     return 0
 
 
-def _work(args) -> int:
+def _work(args, *, dynamic: bool = False) -> int:
     context = ssl.create_default_context(cafile=args.ca_file)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     with args.token_file.open("rb") as stream:
@@ -168,6 +226,18 @@ def _work(args) -> int:
         replica = _ReplicaNode(args.data_dir, client)
         worker = ReportNodeWorker(client, replica.process)
         stop = Event()
+        draining = False
+
+        def lifecycle() -> str:
+            if draining:
+                worker.reconcile_drain()
+                return "draining" if worker.lease is not None else "drained"
+            return "joining" if waiting_reason is not None else "active"
+
+        def drain():
+            nonlocal draining
+            draining = True
+            return {"lifecycle": lifecycle()}
 
         def retry_handshake():
             nonlocal waiting_reason
@@ -196,6 +266,8 @@ def _work(args) -> int:
             return replica.local.latest(args.task, kind)
 
         def claim():
+            if draining:
+                return {"result": None, "status": lifecycle()}
             checkpoint = latest("checkpoint")
             if checkpoint is None:
                 return {"state": "waiting_for_checkpoint"}
@@ -206,9 +278,11 @@ def _work(args) -> int:
         def complete():
             require_pairing()
             result = replica.handle("complete", {}, worker)
-            if result is not None:
-                return result
-            return {"result": worker.complete(), "status": worker.status, "reason": worker.error_code}
+            if result is None:
+                result = {"result": worker.complete(), "status": worker.status, "reason": worker.error_code}
+            if dynamic:
+                result["lifecycle"] = lifecycle()
+            return result
 
         def restore():
             # A registered report artifact is immutable. A complete local replica
@@ -227,18 +301,26 @@ def _work(args) -> int:
 
         def status():
             cursor = sync()["cursor"]
-            return {"status": worker.status, "reason": worker.error_code, "cursor": cursor, "task_id": args.task}
+            result = {"status": worker.status, "reason": worker.error_code, "cursor": cursor, "task_id": args.task}
+            if dynamic:
+                result["lifecycle"] = lifecycle()
+            return result
 
         initial = {"state": "paired", "node_id": args.node, "task_id": args.task}
         if waiting_reason is not None:
             initial.update(state="waiting_for_coordinator", reason=waiting_reason)
+        if dynamic:
+            initial["lifecycle"] = lifecycle()
         _reply(initial)
         retry = None
         if waiting_reason is not None:
             retry = Thread(target=retry_handshake, name="suwan-p4-handshake", daemon=True)
             retry.start()
         try:
-            _console({"sync": sync, "claim": claim, "complete": complete, "restore": restore, "status": status})
+            commands = {"sync": sync, "claim": claim, "complete": complete, "restore": restore, "status": status}
+            if dynamic:
+                commands["drain"] = drain
+            _console(commands)
         finally:
             stop.set()
             if retry is not None:
@@ -279,6 +361,8 @@ def main() -> int:
     if args.data_dir.is_symlink() or args.data_dir.is_junction():
         parser.error("data directory must not redirect to another directory")
     args.data_dir = args.data_dir.resolve()
+    if _p5_managed(args.data_dir):
+        parser.error("P5 workspace must be opened through the P5 pilot")
     try:
         return args.callback(args)
     except NodeProtocolError as exc:
