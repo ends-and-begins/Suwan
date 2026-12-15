@@ -34,6 +34,7 @@ _REASONS = {
     "interrupted_step": "上次处理在保存结果前中断，请核对后再试。",
     "invalid_model_result": "模型结果的格式或引用未通过检查。",
     "report_facts_need_review": "生成结果与已提取的数据不一致，请核对后重试。",
+    "report_checkpoint_facts_need_review": "已保存的摘要与提取数据不一致。请核对资料后新建报告任务。",
     "prompt_too_long": "资料或已提取的结果超出当前处理上限。",
     "budget_exhausted": "本日模型调用额度已用完。",
     "model_failed": "模型请求未完成，请检查连接后继续。",
@@ -51,6 +52,12 @@ _REASONS = {
     "source_changed": "这份资料已变更，请重新选择资料并保存为新任务。",
     "source_not_selected": "该资料不属于选中的任务。",
     "source_withdrawn": "此任务的来源已撤回，报告已失效。请选择仍获授权的资料新建任务。",
+    "report_node_not_approved": "所选设备不在本次可用设备列表中。",
+    "report_node_unavailable": "无法开启报告节点连接，请检查地址、端口和证书。",
+    "report_node_cleanup_pending": "上次节点连接尚未关闭，请稍后重试，或取消设备选择后使用本机。",
+    "report_node_integrity": "节点检查点未通过完整性核对。",
+    "report_node_failed": "节点没有完成资料核验。",
+    "waiting_for_node": "等待获批设备核验资料。可连接设备后继续，也可改用本机。",
     "source_unreadable": "这份资料无法读取，请检查文件是否仍在原位置。",
     "source_result_discarded": "模型已返回，但资料随后变更或无法读取。本次结果已丢弃，请核对资料后再确认是否重试。",
     "paused_by_user": "已在检查点暂停。",
@@ -103,6 +110,8 @@ class ReportWindow(tk.Toplevel):
         self._destination: dict = {}
         self._api_ready = False
         self._storage_ready = False
+        self._node_choices: tuple[str, ...] = ()
+        self._node_choice_task: str | None = None
 
         self.title("苏晚 · 整理资料")
         self.minsize(760, 520)
@@ -211,7 +220,17 @@ class ReportWindow(tk.Toplevel):
         self.progress.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 9))
 
         actions = ttk.Frame(panel, style="Card.TFrame")
-        actions.grid(row=4, column=0, columnspan=2, sticky="ew")
+        self._node_panel = ttk.Frame(panel, style="Card.TFrame")
+        self._node_panel.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 7))
+        device_heading = ttk.Frame(self._node_panel, style="Card.TFrame")
+        device_heading.pack(fill="x")
+        ttk.Label(device_heading, text="执行设备（可多选，留空使用本机）", style="Card.TLabel").pack(side="left")
+        self._copy_task = ttk.Button(device_heading, text="复制任务 ID", command=self._copy_task_id)
+        self._copy_task.pack(side="right")
+        self._node_list = tk.Listbox(self._node_panel, height=3, selectmode="multiple", exportselection=False)
+        self._node_list.pack(fill="x", pady=(3, 0))
+        self._node_panel.grid_remove()
+        actions.grid(row=5, column=0, columnspan=2, sticky="ew")
         self.start_button = ttk.Button(actions, text="开始", command=self._confirm_start)
         self.pause_button = ttk.Button(actions, text="暂停", command=lambda: self._control("pause"))
         self.cancel_button = ttk.Button(actions, text="取消任务", command=self._confirm_cancel)
@@ -268,6 +287,11 @@ class ReportWindow(tk.Toplevel):
 
     def _show_selection(self) -> None:
         row = self._selected()
+        task_id = row["id"] if row else None
+        if task_id != self._node_choice_task:
+            self._node_choice_task = task_id
+            self._node_list.selection_clear(0, "end")
+        self._copy_task.configure(state="normal" if task_id else "disabled")
         if row is None:
             self._detail.set("目前没有选中的任务。" if self._rows else "保存资料后，可在这里查看进度。")
             self._content.set("")
@@ -291,9 +315,21 @@ class ReportWindow(tk.Toplevel):
             if reason:
                 status += f"\n{source + ' · ' if source else ''}{reason}"
             self._detail.set(status)
+            if node_status := row.get("node_status"):
+                label = {"connected": "节点连接已开启", "waiting_for_node": "等待设备核验资料",
+                         "artifact_available": "报告副本可领取", "artifact_replication_failed": "报告仅保存在本机",
+                         "listener_cleanup_pending": "上次节点连接等待清理"}
+                self._detail.set(f"{status}\n{label.get(node_status, node_status)} · 任务 ID {row['id']}")
             self._content.set(names_text)
             self.progress.configure(value=row["done"], maximum=max(1, row["total"]))
         self._sync_controls()
+
+    def _copy_task_id(self) -> None:
+        row = self._selected()
+        if row is not None:
+            self.clipboard_clear()
+            self.clipboard_append(row["id"])
+            self._status.set("任务 ID 已复制。")
 
     def _sync_controls(self) -> None:
         row = self._selected() or {}
@@ -370,8 +406,17 @@ class ReportWindow(tk.Toplevel):
         action = "retry" if row["state"] == "unknown" else "start"
         if not self._can_control(action, row):
             return
+        node_ids = tuple(self._node_choices[i] for i in self._node_list.curselection())
         if row.get("local_only") and row["state"] in {"ready", "paused"}:
-            self._control("start", task_id=row["id"])
+            if not node_ids:
+                self._control("start", task_id=row["id"])
+                return
+            confirmed = messagebox.askyesno(
+                "确认发布副本", f"把此报告副本提供给已配对设备 {', '.join(node_ids)}？",
+                parent=self, default=messagebox.NO,
+            )
+            if self._alive() and confirmed:
+                self._control("start", task_id=row["id"], node_ids=node_ids)
             return
         destination = self._destination.copy()
         try:
@@ -388,11 +433,14 @@ class ReportWindow(tk.Toplevel):
         message = (
             f"{target}  {_destination_text(destination)}\n{address}\n\n"
             "本次处理会向该服务提交报告要求、以下资料的内容及提炼结果。\n"
-            f"{names}{caution}\n\n是否继续？"
+            f"{names}{caution}"
         )
+        if node_ids:
+            message += f"\n\n以下已配对设备也将接收这些资料、报告要求和任务副本：{', '.join(node_ids)}。"
+        message += "\n\n是否继续？"
         confirmed = messagebox.askyesno("确认模型调用", message, parent=self, default=messagebox.NO)
         if self._alive() and confirmed:
-            self._control(action, task_id=row["id"], destination=destination)
+            self._control(action, task_id=row["id"], destination=destination, node_ids=node_ids)
 
     def _confirm_cancel(self) -> None:
         row = self._selected()
@@ -433,13 +481,17 @@ class ReportWindow(tk.Toplevel):
                 "正在撤回资料…", "撤回未完成，请查看任务状态。",
             )
 
-    def _control(self, action: str, *, task_id: str | None = None, destination: dict | None = None) -> None:
+    def _control(self, action: str, *, task_id: str | None = None, destination: dict | None = None,
+                 node_ids: tuple[str, ...] = ()) -> None:
         row = self._selected() if task_id is None else self._rows.get(task_id)
         if row is None or not self._can_control(action, row):
             return
         task_id = row["id"]
+        options = {"destination": destination}
+        if node_ids:
+            options["node_ids"] = node_ids
         self._begin_operation(
-            lambda: self._app.server.report_control(task_id, action, destination=destination),
+            lambda: self._app.server.report_control(task_id, action, **options),
             lambda result: self._controlled(action, result),
             "正在处理…", "操作暂时无法完成，请稍后再试。",
         )
@@ -555,10 +607,22 @@ class ReportWindow(tk.Toplevel):
         self._destination = result["destination"]
         self._api_ready = result["api_ready"]
         self._storage_ready = True
+        nodes = tuple(result.get("distributed_nodes", ()))
+        if nodes != self._node_choices:
+            self._node_choices = nodes
+            self._node_list.delete(0, "end")
+            for node in nodes:
+                self._node_list.insert("end", node)
+            if nodes:
+                self._node_panel.grid()
+            else:
+                self._node_panel.grid_remove()
         if self._api_ready:
             self._destination_label.set("当前模型  " + _destination_text(self._destination))
         else:
             self._destination_label.set("模型暂不可用，仍可在本机保存资料")
+        if result.get("node_config_error"):
+            self._destination_label.set(self._destination_label.get() + " · 节点配置无效，使用本机")
         self._rows = {row["id"]: row for row in result["tasks"]}
         self._task_ids = list(self._rows)
         selected = self.tree.selection()

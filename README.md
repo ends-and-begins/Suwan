@@ -106,6 +106,10 @@ pip install -e ".[dev]"
 TTS 独立使用小米 MiMo 通用 API 的 `MIMO_API_KEY`，生成 WAV；GUI 支持播放和停止。
 旧版 `MINIMAX_API_KEY` 有平台归属歧义，默认暂停调用；确认它属于 MiniMax 后另设 `SUWAN_MINIMAX_KEY_CONFIRMED=1`。MiMo Token Plan 凭据不能混用。详见 [供应商配置与历史迁移](docs/provider-configuration.md)。
 
+## 桌面报告节点
+
+资料报告默认为本机执行。需要由已配对设备核验资料并领取报告副本时，参阅[桌面报告节点说明](docs/v2-g3-desktop-report-nodes.md)。
+
 ## 基准决策
 | 项 | 决定 |
 |---|---|

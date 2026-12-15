@@ -16,6 +16,7 @@ from suwan.calls import CallDenied
 from suwan.context import bound_messages
 from suwan.services.llm_request import llm_chat
 from suwan.services.report_capabilities import model_destination_allowed, report_output_path
+from suwan.services.report_delegation import ReportDelegation, ReportNodeConfig
 from suwan.services.report_task import (
     ReportChunk, ReportStepBlocked, ReportTaskService, _extract_payload, _request_json,
     _source_labels, _strict_report_json,
@@ -55,6 +56,7 @@ class _Job:
     request: asyncio.Task | None = None
     request_cancel: Event | None = None
     worker: asyncio.Task | None = None
+    delegation: ReportDelegation | None = None
 
 
 class _ApprovedModel:
@@ -154,10 +156,15 @@ class ReportRuntime:
         self._operations = asyncio.Lock()
         self._initialization = asyncio.Lock()
         self._reconciliation = asyncio.Lock()
+        self._listener_cleanup = asyncio.Lock()
         self._service: ReportTaskService | None = None
         self._job: _Job | None = None
         self._closed = False
         self._pending_recovery: set[str] = set()
+        self._node_config: ReportNodeConfig | None = None
+        self._node_config_error = False
+        self._delegation: ReportDelegation | None = None
+        self._replica_failure_task: str | None = None
 
     def _destination(self) -> dict[str, str]:
         llm = self.runtime.llm
@@ -183,6 +190,10 @@ class ReportRuntime:
         settings = self.runtime.settings
         store = ReportTaskStore(settings.data_dir / "report_tasks.sqlite3")
         service = ReportTaskService(store, settings.output_dir / "reports")
+        try:
+            self._node_config = ReportNodeConfig.load(settings.data_dir)
+        except (OSError, ValueError, TypeError):
+            self._node_config_error = True
         return service, {task["id"] for task in store.list_tasks() if task["state"] == "running"}
 
     async def _load(self) -> ReportTaskService:
@@ -270,7 +281,16 @@ class ReportRuntime:
             return {"tasks": [], "destination": destination, "api_ready": False, "reason": "storage_unavailable"}
         if self._closed:
             return {"tasks": [], "destination": destination, "api_ready": False, "reason": "report_closed"}
-        return {"tasks": rows, "destination": self._visible_destination(), "api_ready": self._api_ready()}
+        delegation = self._delegation
+        for row in rows:
+            if delegation is not None and row["id"] == delegation.task_id:
+                row["node_status"] = delegation.status
+                row["node_ids"] = sorted(delegation.nodes)
+            elif self._replica_failure_task == row["id"] and row["state"] == "succeeded":
+                row["node_status"] = "artifact_replication_failed"
+        config = self._node_config
+        return {"tasks": rows, "destination": self._visible_destination(), "api_ready": self._api_ready(),
+                "distributed_nodes": config.node_ids if config else (), "node_config_error": self._node_config_error}
 
     async def submit(self, paths, instruction: str, request_key: str) -> dict:
         async with self._operations:
@@ -301,6 +321,7 @@ class ReportRuntime:
 
     async def control(
         self, task_id: str, action: str, destination: dict | None = None, *, source_id: str | None = None,
+        node_ids: tuple[str, ...] = (),
     ) -> dict:
         if action == "cancel" and self._job is not None and self._job.task_id == task_id:
             self._abort(self._job)
@@ -319,6 +340,8 @@ class ReportRuntime:
                     if job is not None and job.task_id == task_id:
                         self._abort(job)
                     withdrawn = await asyncio.to_thread(service.store.withdraw_source, task_id, source_id)
+                    if withdrawn:
+                        await self._close_task_listener(task_id)
                     return _result(withdrawn, None if withdrawn else "source_withdrawn")
                 if action == "open":
                     return await asyncio.to_thread(self._open_file, service, task)
@@ -327,6 +350,8 @@ class ReportRuntime:
                     if job is not None and job.task_id == task_id:
                         self._abort(job)
                     cancelled = await asyncio.to_thread(service.store.cancel, task_id)
+                    if cancelled:
+                        await self._close_task_listener(task_id)
                     return _result(cancelled, None if cancelled else "resume_not_allowed")
                 if action == "pause":
                     job = self._job
@@ -336,14 +361,15 @@ class ReportRuntime:
                     paused = await asyncio.to_thread(service.store.pause, task_id, "paused_by_user")
                     return _result(paused, None if paused else "resume_not_allowed")
                 if action in {"start", "retry"}:
-                    return await self._start(service, task, action, destination)
+                    return await self._start(service, task, action, destination, node_ids)
                 return _result(False, "resume_not_allowed")
             except KeyError:
                 return _result(False, "task_missing")
             except (OSError, ValueError, sqlite3.Error) as exc:
                 return _result(False, _storage_reason(exc))
 
-    async def _start(self, service: ReportTaskService, task: dict, action: str, destination: dict | None) -> dict:
+    async def _start(self, service: ReportTaskService, task: dict, action: str, destination: dict | None,
+                     node_ids: tuple[str, ...]) -> dict:
         task_id, state = task["id"], task["state"]
         if self._job is not None:
             return _result(False, "report_busy")
@@ -368,6 +394,26 @@ class ReportRuntime:
                    external_allowed=not local_only)
         self._job = job
         try:
+            config = self._node_config
+            if (not isinstance(node_ids, (tuple, list))
+                    or any(not isinstance(node, str) for node in node_ids)
+                    or len(set(node_ids)) != len(node_ids)
+                    or (node_ids and (config is None or not set(node_ids).issubset(config.node_ids)))):
+                return _result(False, "report_node_not_approved")
+            previous = self._delegation
+            if previous is not None and (node_ids or previous.status != "listener_cleanup_pending"):
+                closed = await self._close_task_listener(previous.task_id, expected=previous)
+                if node_ids and not closed:
+                    return _result(False, "report_node_cleanup_pending")
+            if node_ids and config is not None:
+                try:
+                    job.delegation = await asyncio.to_thread(
+                        ReportDelegation, self.runtime.settings.data_dir, service, task_id, config,
+                        tuple(node_ids), job.abort,
+                    )
+                except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                    return _result(False, "report_node_unavailable")
+                self._delegation = job.delegation
             if action == "retry" and not await asyncio.to_thread(service.store.retry_unknown, task_id):
                 return _result(False, "resume_not_allowed")
             if state == "paused" and not await asyncio.to_thread(service.store.resume, task_id):
@@ -382,16 +428,27 @@ class ReportRuntime:
             return _result(True)
         finally:
             if job.worker is None:
-                self._job = None
+                try:
+                    if job.delegation is not None:
+                        await self._close_task_listener(task_id, expected=job.delegation)
+                finally:
+                    self._job = None
 
     async def _drive(self, service: ReportTaskService, job: _Job, step: dict) -> None:
-        def model_for_step(_task, step):
+        def model_for_step(task, step):
+            if job.delegation is not None:
+                job.delegation.prepare(task, step)
             return _ApprovedModel(self, job, service.store, step)
 
         try:
             while not job.abort.is_set():
                 task = await asyncio.to_thread(service.advance, job.task_id, model_for_step=model_for_step,
                                                claimed_step=step)
+                if task["state"] == "succeeded" and job.delegation is not None:
+                    try:
+                        await asyncio.to_thread(job.delegation.publish, task)
+                    except (OSError, ValueError, sqlite3.Error):
+                        self._replica_failure_task = job.task_id
                 if task["state"] != "ready":
                     return
                 if job.pause_requested:
@@ -411,7 +468,26 @@ class ReportRuntime:
             self._pending_recovery.add(job.task_id)
             await self._recover_pending(service)
         finally:
-            self._job = None
+            try:
+                if job.delegation is not None and job.delegation.status != "artifact_available":
+                    await self._close_task_listener(job.task_id, expected=job.delegation)
+            finally:
+                self._job = None
+
+    async def _close_task_listener(self, task_id: str, *, expected: ReportDelegation | None = None) -> bool:
+        async with self._listener_cleanup:
+            current = self._delegation
+            if current is None or current.task_id != task_id or (expected is not None and current is not expected):
+                return True
+            current.fence()
+            try:
+                await asyncio.to_thread(current.close)
+            except (OSError, RuntimeError) as exc:
+                current.status = "listener_cleanup_pending"
+                _LOG.warning("报告节点连接尚未关闭（%s）", type(exc).__name__)
+                return False
+            self._delegation = None
+            return True
 
     def _request_block(self, job: _Job) -> str | None:
         if job.abort.is_set() or self._closed:
@@ -520,3 +596,6 @@ class ReportRuntime:
                 self._abort(job)
         if job is not None and job.worker is not None:
             await job.worker
+        listener = self._delegation
+        if listener is not None and not await self._close_task_listener(listener.task_id, expected=listener):
+            raise OSError("报告节点连接未能关闭")

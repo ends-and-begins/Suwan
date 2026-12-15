@@ -216,10 +216,9 @@ def _requested_headcount_conflicts(instruction: str, evidence: list[dict], summa
             continue
         if any(re.search(metric, gap) and _MISSING_HEADCOUNT.search(gap) for gap in summary["limitations"]):
             return True
-        if len(observed) == 1 and all(
-            observed.isdisjoint(int(numeric or with_unit) for numeric, with_unit in pattern.findall(conclusion))
-            for conclusion in conclusions
-        ):
+        reported = {int(numeric or with_unit) for conclusion in conclusions
+                    for numeric, with_unit in pattern.findall(conclusion)}
+        if reported - observed or (len(observed) == 1 and not reported):
             return True
     return False
 
@@ -457,6 +456,8 @@ class ReportTaskService:
                     raise ValueError("invalid local evidence checkpoint")
             else:
                 summary = _summary(summary, allowed)
+                if _requested_headcount_conflicts(task["instruction"], findings, summary):
+                    raise ReportStepBlocked("report_checkpoint_facts_need_review", state="failed")
         except (KeyError, StopIteration, TypeError, ValueError) as exc:
             raise ReportStepBlocked("task_integrity", state="failed") from exc
         content = _markdown(summary, task["sources"])

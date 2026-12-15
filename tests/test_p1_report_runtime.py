@@ -15,7 +15,7 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts._offline import isolated_environment
 from suwan.adapters.llm import LLMClient
@@ -24,6 +24,7 @@ from suwan.calls import CallDenied, CallPolicy
 from suwan.clock import ManualClock
 from suwan.config import Settings
 from suwan.services.report_runtime import ReportRuntime
+from suwan.services.report_task import ReportStepBlocked
 from suwan.tasks.report_store import ReportTaskStore
 
 
@@ -205,6 +206,33 @@ class ReportRuntimeIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(store.get(task_id)["reason"], "source_withdrawn")
         self.assertTrue(all(step["state"] == "cancelled" and step["result"] is None for step in store.steps(task_id)))
         self.assertEqual(len(self.transport.sent), 1)
+
+    async def test_listener_cleanup_failure_does_not_block_local_report(self):
+        first = await self._submit(self._source("节点资料.md", "活动安排在周五。"))
+        destination = (await self.reports.view())["destination"]
+        self.reports._node_config = SimpleNamespace(node_ids=("worker-a",))
+        listener = Mock(task_id=first, status="connected", nodes={"worker-a"})
+        listener.prepare.side_effect = ReportStepBlocked("waiting_for_node")
+        listener.close.side_effect = [OSError("test listener cleanup"), OSError("test retry"), None]
+
+        with patch("suwan.services.report_runtime.ReportDelegation", return_value=listener) as create_listener:
+            self.assertTrue((await self.reports.control(first, "start", destination, node_ids=("worker-a",)))["ok"])
+            await self._wait_for_row(first, lambda row: row.get("node_status") == "listener_cleanup_pending")
+            listener.fence.assert_called_once_with()
+
+            next_task = await self._submit(self._source("本机资料.md", "活动安排在周五。"), key="local-after-failure")
+            blocked = await self.reports.control(next_task, "start", destination, node_ids=("worker-a",))
+            self.assertEqual(blocked["reason"], "report_node_cleanup_pending")
+            create_listener.assert_called_once()
+
+            finding = _finding("S01", "活动安排在周五。")
+            self.transport.responses.extend([[finding], _model_summary(finding)])
+            self.assertTrue((await self.reports.control(next_task, "start", destination))["ok"])
+            await self._wait_for_row(next_task, lambda row: row["state"] == "succeeded")
+            self.assertTrue((await self.reports.control(next_task, "open"))["ok"])
+            self.assertTrue(await self.reports._close_task_listener(first))
+            self.assertIsNone(self.reports._delegation)
+            self.assertEqual(listener.close.call_count, 3)
 
     async def test_report_requires_secure_model_target_and_available_budget(self):
         selected = self._source("授权与预算.md", "活动改到周五。")

@@ -24,6 +24,7 @@ from scripts.acceptance_p2 import (
 from suwan.services.report_replication import (
     local_report_status,
     publish_checkpoint, publish_report_artifact, replicated_input, restore_report_artifact,
+    work_input as _work_input, work_payload as _work_payload,
 )
 from suwan.tasks.authority import AuthorityError
 from suwan.tasks.replica_store import ReplicaConflictError, ReplicaIntegrityError, ReplicaStore
@@ -32,19 +33,6 @@ from suwan.tasks.replica_sync import fetch_objects, sync_events
 
 class ReplicaRecoveryRequired(RuntimeError):
     """The report and the existing delegation require matching replica data."""
-
-
-def _work_payload(event: dict) -> dict:
-    return {"operation": "replicated_report", "checkpoint_seq": event["seq"], "step": event["payload"]["step"]}
-
-
-def _work_input(local: ReplicaStore, payload: dict) -> dict:
-    if set(payload) != {"operation", "checkpoint_seq", "step"} or payload["operation"] != "replicated_report":
-        raise ValueError("invalid replicated work")
-    event = local.event(payload["checkpoint_seq"])
-    if event is None:
-        raise ValueError("report checkpoint is not available")
-    return replicated_input(local, event, payload["step"])
 
 
 def _validate_replicated_result(local: ReplicaStore, payload: dict, result: dict) -> None:

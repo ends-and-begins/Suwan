@@ -10,6 +10,7 @@ import re
 import stat
 
 from suwan.adapters.artifacts import publish_artifact
+from suwan.services.report_capabilities import bound_text_path
 from suwan.services.report_task import (
     _LINE_BREAK,
     _MAX_CHUNKS,
@@ -204,7 +205,7 @@ def publish_checkpoint(
         mode = source.get("line_numbering", "legacy")
         if mode not in ("physical", "legacy"):
             raise ValueError("unsupported source line numbering")
-        raw, lines = _read_source(Path(source["path"]), physical_lines=mode == "physical")
+        raw, lines = _read_source(bound_text_path(source), physical_lines=mode == "physical")
         digest = _sha(source["sha256"])
         if hashlib.sha256(raw).hexdigest() != digest:
             raise ValueError("authoritative report source has changed")
@@ -267,7 +268,7 @@ def _content(replica: ReplicaStore, digests: list[str]) -> dict[str, bytes]:
 
 
 def replicated_input(replica: ReplicaStore, event: dict, spec: dict) -> dict:
-    """Rebuild fixture model inputs only from the locally committed checkpoint."""
+    """Rebuild model inputs only from the locally committed checkpoint."""
     task_id, payload = _event(replica, event, "checkpoint")
     position = _validate_snapshot(task_id, payload)
     if (not isinstance(spec, dict) or spec != payload["step"] or _spec(spec) != payload["plan"][position]
@@ -295,6 +296,23 @@ def replicated_input(replica: ReplicaStore, event: dict, spec: dict) -> dict:
     lines = documents[source_id]
     return {"operation": "extract", "instruction": instruction, "source_id": source_id,
             "first_line": first, "lines": list(lines[first - 1:last])}
+
+
+def work_payload(event: dict) -> dict:
+    return {"operation": "replicated_report", "checkpoint_seq": event["seq"], "step": event["payload"]["step"]}
+
+
+def work_input(replica: ReplicaStore, payload: dict) -> dict:
+    if set(payload) != {"operation", "checkpoint_seq", "step"} or payload["operation"] != "replicated_report":
+        raise ValueError("invalid replicated work")
+    event = replica.event(payload["checkpoint_seq"])
+    if event is None:
+        raise ValueError("report checkpoint is not available")
+    return replicated_input(replica, event, payload["step"])
+
+
+def work_receipt(replica: ReplicaStore, payload: dict) -> dict:
+    return {"input_sha256": hashlib.sha256(_serialize(work_input(replica, payload))).hexdigest()}
 
 
 def _report_name(task_id: str) -> str:

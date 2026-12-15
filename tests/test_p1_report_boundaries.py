@@ -270,6 +270,58 @@ class ReportBoundaryTest(unittest.TestCase):
         self.assertTrue(self.store.resume(task_id))
         self.assertEqual(self.service.run(task_id)["state"], "succeeded")
 
+    def test_matching_headcount_does_not_hide_unsupported_counts(self):
+        self.source.write_text("确认人数为24人。\n", encoding="utf-8")
+        citations = [{"source_id": "S01", "first_line": 1, "last_line": 1}]
+        evidence = {"text": "确认人数为24人。", "citations": citations}
+        wrong = {"text": "确认人数为240人。", "citations": citations}
+        for key, findings in (("split", [evidence, wrong]), ("same-line", [
+            {"text": evidence["text"] + wrong["text"], "citations": citations},
+        ])):
+            with self.subTest(key=key):
+                task = self.service.submit([self.source], "核对确认人数", request_key=key)
+                with (
+                    patch.object(self.model, "extract", return_value=[evidence]),
+                    patch.object(self.model, "synthesize", return_value={
+                        "sections": [{"title": "报名", "findings": findings}], "limitations": [],
+                    }),
+                ):
+                    stopped = self.service.run(task)
+                self.assertEqual((stopped["state"], stopped["reason"]), ("paused", "report_facts_need_review"))
+                self.assertIsNone(stopped["artifact"])
+                self.assertFalse((self.output / f"report-{task}.md").exists())
+
+    def test_resume_checks_a_summary_saved_before_the_fix(self):
+        self.source.write_text("确认人数为24人。\n", encoding="utf-8")
+        task = self.service.submit([self.source], "核对确认人数", request_key="legacy-summary")
+        citations = [{"source_id": "S01", "first_line": 1, "last_line": 1}]
+        evidence = {"text": "确认人数为24人。", "citations": citations}
+        with patch.object(self.model, "extract", return_value=[evidence]):
+            self.service.advance(task)
+        summary = self.store.claim(task)
+        self.assertTrue(self.store.complete(task, summary["id"], summary["attempt"], {
+            "sections": [{"title": "报名", "findings": [
+                evidence, {"text": "确认人数为240人。", "citations": citations},
+            ]}],
+            "limitations": [],
+        }))
+
+        stopped = ReportTaskService(self.store, self.output).run(task)
+
+        self.assertEqual((stopped["state"], stopped["reason"]), ("failed", "report_checkpoint_facts_need_review"))
+        self.assertIsNone(stopped["artifact"])
+        self.assertFalse(self.output.exists())
+
+    def test_headcounts_can_distinguish_two_supported_versions(self):
+        self.source.write_text("初版确认人数为24人。最终版确认人数为30人。\n", encoding="utf-8")
+        task = self.service.submit([self.source], "分别报告初版和最终版确认人数", request_key="versions")
+        findings = [{"text": text, "citations": [{"source_id": "S01", "first_line": 1, "last_line": 1}]}
+                    for text in ("初版确认人数为24人。", "最终版确认人数为30人。")]
+        with patch.object(self.model, "extract", return_value=findings):
+            result = self.service.run(task)
+        self.assertEqual(result["state"], "succeeded")
+        self.assertTrue(Path(result["artifact"]["path"]).is_file())
+
     def test_response_parser_rejects_nested_duplicate_keys_and_non_json_constants(self):
         for value in ('{"sections": [{"text": "24", "text": "42"}]}', '{"number": NaN}'):
             with self.subTest(value=value), self.assertRaises(ValueError):

@@ -294,11 +294,12 @@ class RuntimeThread:
     def report_submit(self, paths, instruction: str, request_key: str) -> Future:
         return self._submit(self.runtime.report_runtime.submit(tuple(paths), instruction, request_key))
 
-    def report_control(self, task_id: str, action: str, destination: dict | None = None) -> Future:
+    def report_control(self, task_id: str, action: str, destination: dict | None = None,
+                       *, node_ids: tuple[str, ...] = ()) -> Future:
         approved = dict(destination) if destination is not None else None
         if action in {"start", "retry"}:
             return self._submit(self._after_settings(
-                lambda: self.runtime.report_runtime.control(task_id, action, approved)
+                lambda: self.runtime.report_runtime.control(task_id, action, approved, node_ids=tuple(node_ids))
             ))
         return self._submit(self.runtime.report_runtime.control(task_id, action, approved))
 
