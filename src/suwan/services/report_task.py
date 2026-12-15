@@ -16,10 +16,10 @@ from suwan.adapters.artifacts import (
     artifact_digest, publish_artifact, remove_registered_artifact,
 )
 from suwan.context import MAX_PROMPT_CHARS
+from suwan.services.report_capabilities import bound_text_path, report_output_path, selected_text_path
 from suwan.tasks.authority import AuthorityError
 from suwan.tasks.report_store import ReportTaskStore
 
-_FILE_TYPES = frozenset({".txt", ".md", ".markdown"})
 _MAX_FILES = 12
 _MAX_FILE_BYTES = 512 * 1024
 _MAX_INPUT_BYTES = 1024 * 1024
@@ -315,10 +315,7 @@ class ReportTaskService:
         for index, requested in enumerate(paths, start=1):
             if index > _MAX_FILES:
                 raise ValueError("每个任务最多选择 12 份资料")
-            path = Path(requested).expanduser()
-            if path.suffix.lower() not in _FILE_TYPES or path.is_symlink() or path.is_junction():
-                raise ValueError("请选择 TXT 或 Markdown 普通文件")
-            path = path.resolve(strict=True)
+            path = selected_text_path(requested)
             if path in selected:
                 raise ValueError("同一文件不能在一个任务中重复选择")
             selected.add(path)
@@ -347,6 +344,8 @@ class ReportTaskService:
         if step is None:
             return self.store.get(task_id)
         task = self.store.get(task_id)
+        if task["reason"] == "source_withdrawn":
+            return task
         attempt = step["attempt"]
         try:
             documents = self._verified_sources(task["sources"])
@@ -381,8 +380,8 @@ class ReportTaskService:
         for source in sources:
             sid = source["id"]
             try:
-                raw, lines = _read_source(Path(source["path"]), physical_lines=source.get("line_numbering") == "physical")
-            except (OSError, ValueError) as exc:
+                raw, lines = _read_source(bound_text_path(source), physical_lines=source.get("line_numbering") == "physical")
+            except (KeyError, OSError, TypeError, ValueError) as exc:
                 raise ReportStepBlocked("source_unreadable", sid) from exc
             if hashlib.sha256(raw).hexdigest() != source["sha256"]:
                 raise ReportStepBlocked("source_changed", sid)
@@ -461,7 +460,10 @@ class ReportTaskService:
         except (KeyError, StopIteration, TypeError, ValueError) as exc:
             raise ReportStepBlocked("task_integrity", state="failed") from exc
         content = _markdown(summary, task["sources"])
-        path = self.output_dir / f"report-{task['id']}.md"
+        try:
+            path = report_output_path(self.output_dir, task["id"])
+        except (OSError, ValueError) as exc:
+            raise ReportStepBlocked("artifact_write_failed") from exc
         if (
             not any(source.get("line_numbering") for source in task["sources"])
             and summary.get("quality") != _FALLBACK_QUALITY
@@ -480,7 +482,7 @@ class ReportTaskService:
 
         def write() -> None:
             self._verified_sources(task["sources"])
-            publish_artifact(path, content)
+            publish_artifact(report_output_path(self.output_dir, task["id"]), content)
 
         def verify_source() -> None:
             try:

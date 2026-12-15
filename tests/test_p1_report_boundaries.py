@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from suwan.adapters.artifacts import publish_artifact
 from suwan.context import MAX_PROMPT_CHARS
+from suwan.services.report_capabilities import REPORT_CAPABILITIES, bound_text_path, report_output_path
 from suwan.services.report_runtime import _ApprovedModel
 from suwan.services.report_task import (
     ReportChunk, ReportTaskService, _extract_payload, _markdown, _request_json, _strict_report_json,
@@ -44,6 +45,18 @@ class ReportBoundaryTest(unittest.TestCase):
 
     def submit(self, service=None):
         return (service or self.service).submit([self.source], "统计报名人数", request_key="signup")
+
+    def test_report_capabilities_reject_paths_and_scopes_outside_their_grants(self):
+        task = self.store.get(self.submit())
+        source = task["sources"][0]
+        self.assertEqual(set(REPORT_CAPABILITIES), {"read_source", "generate", "publish"})
+        self.assertEqual(bound_text_path(source), self.source.resolve())
+        with self.assertRaises(ValueError):
+            bound_text_path({**source, "scope": "remote"})
+        with self.assertRaises(ValueError):
+            bound_text_path({**source, "path": self.source.name})
+        with self.assertRaises(ValueError):
+            report_output_path(self.output.resolve(), "../unrelated")
 
     def test_repeat_submission_and_resume_after_model_unavailable(self):
         offline = ReportTaskService(self.store, self.output)

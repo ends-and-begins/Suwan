@@ -15,6 +15,7 @@ from suwan.adapters.llm import LLMClient
 from suwan.calls import CallDenied
 from suwan.context import bound_messages
 from suwan.services.llm_request import llm_chat
+from suwan.services.report_capabilities import model_destination_allowed, report_output_path
 from suwan.services.report_task import (
     ReportChunk, ReportStepBlocked, ReportTaskService, _extract_payload, _request_json,
     _source_labels, _strict_report_json,
@@ -165,12 +166,8 @@ class ReportRuntime:
     def _api_ready(self) -> bool:
         if not self.runtime.api_enabled or not self.runtime.llm.available:
             return False
-        try:
-            endpoint = urlsplit(self.runtime.llm.base_url)
-            return (endpoint.scheme in {"https", "http"} and bool(endpoint.hostname)
-                    and endpoint.username is None and endpoint.password is None and not endpoint.query)
-        except ValueError:
-            return False
+        destination = self._destination()
+        return model_destination_allowed(destination, destination)
 
     def _visible_destination(self) -> dict[str, str]:
         destination = self._destination()
@@ -291,7 +288,20 @@ class ReportRuntime:
                 return {"id": None, "reason": "storage_unavailable"}
         return {"id": task_id}
 
-    async def control(self, task_id: str, action: str, destination: dict | None = None) -> dict:
+    async def notifications(self, task_id: str, after_revision: int) -> dict:
+        if self._closed:
+            return {"reason": "report_closed"}
+        try:
+            service = await self._load()
+            return await asyncio.to_thread(service.store.notifications, task_id, after_revision=after_revision)
+        except KeyError:
+            return {"reason": "task_missing"}
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            return {"reason": _storage_reason(exc)}
+
+    async def control(
+        self, task_id: str, action: str, destination: dict | None = None, *, source_id: str | None = None,
+    ) -> dict:
         if action == "cancel" and self._job is not None and self._job.task_id == task_id:
             self._abort(self._job)
         async with self._operations:
@@ -301,6 +311,15 @@ class ReportRuntime:
                 service = await self._load()
                 await self._recover_pending(service)
                 task = await asyncio.to_thread(service.store.get, task_id)
+                if action == "withdraw_source":
+                    sources = self._visible_sources(task["sources"])
+                    if not isinstance(source_id, str) or not any(source["id"] == source_id for source in sources):
+                        return _result(False, "source_not_selected")
+                    job = self._job
+                    if job is not None and job.task_id == task_id:
+                        self._abort(job)
+                    withdrawn = await asyncio.to_thread(service.store.withdraw_source, task_id, source_id)
+                    return _result(withdrawn, None if withdrawn else "source_withdrawn")
                 if action == "open":
                     return await asyncio.to_thread(self._open_file, service, task)
                 if action == "cancel":
@@ -342,7 +361,7 @@ class ReportRuntime:
         if not local_only:
             if not self._api_ready():
                 return _result(False, "model_unavailable")
-            if not isinstance(destination, dict) or destination != self._destination():
+            if not model_destination_allowed(destination, self._destination()):
                 return _result(False, "authorization_changed")
         llm = self.runtime.llm
         job = _Job(task_id, self._destination(), llm, llm.request_generation, asyncio.get_running_loop(),
@@ -398,7 +417,7 @@ class ReportRuntime:
         if job.abort.is_set() or self._closed:
             return "paused_by_user"
         if (not job.external_allowed or not self._api_ready()
-                or self.runtime.llm is not job.llm or self._destination() != job.destination
+                or self.runtime.llm is not job.llm or not model_destination_allowed(job.destination, self._destination())
                 or job.llm.request_generation != job.generation):
             return "authorization_changed"
         return None
@@ -406,6 +425,8 @@ class ReportRuntime:
     async def _ask(self, job: _Job, store: ReportTaskStore, step: dict, system: str, payload: dict, max_tokens: int):
         if reason := self._request_block(job):
             raise ReportStepBlocked(reason)
+        if type(max_tokens) is not int or not 1 <= max_tokens <= self.runtime.settings.thresholds.max_output_tokens:
+            raise ReportStepBlocked("invalid_report_input")
         prompt = _request_json(payload)
         if bound_messages(system, prompt) != (system, prompt):
             raise ReportStepBlocked("prompt_too_long")
@@ -456,10 +477,15 @@ class ReportRuntime:
 
     @staticmethod
     def _open_file(service: ReportTaskService, task: dict) -> dict:
+        if task["reason"] == "source_withdrawn":
+            return _result(False, "source_withdrawn")
         if task["state"] != "succeeded" or not task["artifact"]:
             return _result(False, "artifact_invalid")
         artifact = task["artifact"]
-        expected = service.output_dir / f"report-{task['id']}.md"
+        try:
+            expected = report_output_path(service.output_dir, task["id"])
+        except (OSError, ValueError):
+            return _result(False, "artifact_invalid")
         if Path(artifact["path"]) != expected or expected.is_symlink() or not expected.is_file():
             return _result(False, "artifact_invalid")
         try:

@@ -20,7 +20,7 @@ from unittest.mock import patch
 from scripts._offline import isolated_environment
 from suwan.adapters.llm import LLMClient
 from suwan.app import SuwanRuntime
-from suwan.calls import CallDenied
+from suwan.calls import CallDenied, CallPolicy
 from suwan.clock import ManualClock
 from suwan.config import Settings
 from suwan.services.report_runtime import ReportRuntime
@@ -160,6 +160,70 @@ class ReportRuntimeIntegrationTest(unittest.IsolatedAsyncioTestCase):
 
         self.transport.responses.append(response)
         return entered, release
+
+    async def test_withdrawing_a_published_source_invalidates_report_across_restart(self):
+        selected = self._source("撤回前.txt", "最终安排周五 14:00")
+        task_id = await self._submit(selected)
+        finding = _finding("S01", "最终安排周五 14:00")
+        self.transport.responses.extend([[finding], _model_summary(finding)])
+        destination = (await self.reports.view())["destination"]
+        self.assertTrue((await self.reports.control(task_id, "start", destination))["ok"])
+        await self._wait_for_row(task_id, lambda row: row["state"] == "succeeded")
+        original = await self.reports.control(task_id, "open")
+        path = Path(original["path"])
+        old_bytes = path.read_bytes()
+
+        rejected = await self.reports.control(task_id, "withdraw_source", source_id="S02")
+        self.assertEqual(rejected["reason"], "source_not_selected")
+        self.assertTrue((await self.reports.control(task_id, "open"))["ok"])
+        for _ in range(2):
+            self.assertTrue((await self.reports.control(task_id, "withdraw_source", source_id="S01"))["ok"])
+        await self._stop()
+        await self._start()
+
+        saved = await self._row(task_id)
+        self.assertEqual((saved["state"], saved["reason"], saved["source_id"]),
+                         ("cancelled", "source_withdrawn", "S01"))
+        self.assertIsNone(saved["artifact"])
+        self.assertEqual((await self.reports.control(task_id, "open"))["reason"], "source_withdrawn")
+        self.assertFalse((await self.reports.control(task_id, "start", destination))["ok"])
+        store = ReportTaskStore(self.runtime.settings.data_dir / "report_tasks.sqlite3")
+        self.assertEqual([e["source_id"] for e in store.events(task_id) if e["event"] == "source_withdrawn"], ["S01"])
+        self.assertEqual(path.read_bytes(), old_bytes)
+
+    async def test_source_withdrawal_fences_a_late_model_result(self):
+        selected = self._source("处理中撤回.txt", "最终安排周五 14:00")
+        task_id = await self._submit(selected)
+        entered, release = self._block_response([_finding("S01", "最终安排周五 14:00")])
+        destination = (await self.reports.view())["destination"]
+        self.assertTrue((await self.reports.control(task_id, "start", destination))["ok"])
+        await self._wait_for_send(entered, task_id)
+        self.assertTrue((await self.reports.control(task_id, "withdraw_source", source_id="S01"))["ok"])
+        release.set()
+        await self._stop()
+        store = ReportTaskStore(self.home / "v2" / "report_tasks.sqlite3")
+        self.assertEqual(store.get(task_id)["reason"], "source_withdrawn")
+        self.assertTrue(all(step["state"] == "cancelled" and step["result"] is None for step in store.steps(task_id)))
+        self.assertEqual(len(self.transport.sent), 1)
+
+    async def test_report_requires_secure_model_target_and_available_budget(self):
+        selected = self._source("授权与预算.md", "活动改到周五。")
+        task_id = await self._submit(selected)
+        llm = self.runtime.llm
+        original_endpoint = llm.base_url
+        for endpoint in ("http://example.invalid/v1", "https://example.invalid/v1#fragment"):
+            llm.base_url = endpoint
+            view = await self.reports.view()
+            self.assertFalse(view["api_ready"])
+            self.assertEqual((await self.reports.control(task_id, "start", view["destination"]))["reason"],
+                             "model_unavailable")
+        llm.base_url = original_endpoint
+        self.runtime.call_manager.set_policy(CallPolicy(0, 0, 0, 0))
+        view = await self.reports.view()
+        self.assertTrue((await self.reports.control(task_id, "start", view["destination"]))["ok"])
+        paused = await self._wait_for_row(task_id, lambda row: row["state"] == "paused")
+        self.assertEqual(paused["reason"], "budget_exhausted")
+        self.assertEqual(self.transport.sent, [])
 
     async def test_exact_authorization_ledger_and_registered_file(self):
         selected = self._source("选中的公告.txt", "SELECTED_SOURCE_SENTINEL 最终安排周五 14:00")

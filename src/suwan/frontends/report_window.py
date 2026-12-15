@@ -49,6 +49,8 @@ _REASONS = {
     "artifact_conflict": "报告位置已有其他文件，请保留文件后检查。",
     "artifact_write_failed": "报告暂时无法写入，请检查输出目录。",
     "source_changed": "这份资料已变更，请重新选择资料并保存为新任务。",
+    "source_not_selected": "该资料不属于选中的任务。",
+    "source_withdrawn": "此任务的来源已撤回，报告已失效。请选择仍获授权的资料新建任务。",
     "source_unreadable": "这份资料无法读取，请检查文件是否仍在原位置。",
     "source_result_discarded": "模型已返回，但资料随后变更或无法读取。本次结果已丢弃，请核对资料后再确认是否重试。",
     "paused_by_user": "已在检查点暂停。",
@@ -87,6 +89,9 @@ class ReportWindow(tk.Toplevel):
         self._poll_id: str | None = None
         self._view_pending = False
         self._operation_pending = False
+        self._notice_pending = False
+        self._notice_task: str | None = None
+        self._notice_revision = -1
         self._generation = 0
         self._paths: list[str] = []
         self._rows: dict[str, dict] = {}
@@ -211,7 +216,10 @@ class ReportWindow(tk.Toplevel):
         self.pause_button = ttk.Button(actions, text="暂停", command=lambda: self._control("pause"))
         self.cancel_button = ttk.Button(actions, text="取消任务", command=self._confirm_cancel)
         self.open_button = ttk.Button(actions, text="打开报告", command=lambda: self._control("open"))
-        for button in (self.start_button, self.pause_button, self.cancel_button, self.open_button):
+        self.withdraw_button = ttk.Menubutton(actions, text="撤回资料")
+        self.withdraw_menu = tk.Menu(self.withdraw_button, tearoff=False, postcommand=self._refresh_withdraw_menu)
+        self.withdraw_button.configure(menu=self.withdraw_menu)
+        for button in (self.start_button, self.pause_button, self.cancel_button, self.open_button, self.withdraw_button):
             button.pack(side="left", padx=(0, 4))
         self._show_selection()
 
@@ -250,6 +258,8 @@ class ReportWindow(tk.Toplevel):
         return self._rows.get(selected[0]) if selected else None
 
     def _state_text(self, row: dict) -> str:
+        if row.get("reason") == "source_withdrawn":
+            return "资料已撤回"
         if row.get("pause_requested"):
             return "正在暂停"
         if row.get("quality") == "evidence_only" and row["state"] == "succeeded":
@@ -300,6 +310,7 @@ class ReportWindow(tk.Toplevel):
         )
         for action, button in (("pause", self.pause_button), ("cancel", self.cancel_button), ("open", self.open_button)):
             button.configure(state="normal" if self._can_control(action, row) else "disabled")
+        self.withdraw_button.configure(state="normal" if self._can_control("withdraw_source", row) else "disabled")
 
     def _can_control(self, action: str, row: dict) -> bool:
         if not self._storage_ready or self._operation_pending:
@@ -317,6 +328,8 @@ class ReportWindow(tk.Toplevel):
             return state == "running" and not row.get("pause_requested")
         if action == "cancel":
             return state in {"ready", "paused", "unknown", "running", "waiting_approval"}
+        if action == "withdraw_source":
+            return bool(row.get("sources")) and row.get("reason") != "source_withdrawn"
         return action == "open" and state == "succeeded"
 
     def _save(self) -> None:
@@ -392,6 +405,34 @@ class ReportWindow(tk.Toplevel):
         if self._alive() and confirmed:
             self._control("cancel", task_id=row["id"])
 
+    def _refresh_withdraw_menu(self) -> None:
+        self.withdraw_menu.delete(0, "end")
+        row = self._selected()
+        if row is None or not self._can_control("withdraw_source", row):
+            return
+        for source in row["sources"]:
+            self.withdraw_menu.add_command(
+                label=f"{source['id']}  {source['name']}",
+                command=lambda task_id=row["id"], selected=source: self._confirm_withdraw(task_id, selected),
+            )
+
+    def _confirm_withdraw(self, task_id: str, source: dict) -> None:
+        row = self._rows.get(task_id)
+        if row is None or not self._can_control("withdraw_source", row):
+            return
+        confirmed = messagebox.askyesno(
+            "撤回资料",
+            f"撤回 {source['id']}  {source['name']} 后，此任务将结束，已生成的报告在应用内失效。"
+            "磁盘上的已有文件会保留。继续处理其他资料时，请新建任务。是否撤回？",
+            parent=self, default=messagebox.NO,
+        )
+        if self._alive() and confirmed and self._can_control("withdraw_source", self._rows.get(task_id, {})):
+            self._begin_operation(
+                lambda: self._app.server.report_withdraw_source(task_id, source["id"]),
+                lambda result: self._controlled("withdraw_source", result),
+                "正在撤回资料…", "撤回未完成，请查看任务状态。",
+            )
+
     def _control(self, action: str, *, task_id: str | None = None, destination: dict | None = None) -> None:
         row = self._selected() if task_id is None else self._rows.get(task_id)
         if row is None or not self._can_control(action, row):
@@ -423,6 +464,7 @@ class ReportWindow(tk.Toplevel):
                 "retry": "已确认重试。",
                 "pause": "已请求暂停。",
                 "cancel": "已取消任务。",
+                "withdraw_source": "已撤回资料，报告已失效。",
             }[action])
 
     def _open_file(self, path: str) -> None:
@@ -532,6 +574,38 @@ class ReportWindow(tk.Toplevel):
             self.tree.see(anchor)
             self._preferred_id = None
         self._show_selection()
+        self._refresh_notifications()
+
+    def _refresh_notifications(self) -> None:
+        row = self._selected()
+        if self._notice_pending or row is None or type(row.get("revision")) is not int:
+            return
+        task_id = row["id"]
+        if self._notice_task != task_id:
+            self._notice_task = task_id
+            self._notice_revision = -1
+        if self._notice_revision == row["revision"]:
+            return
+        self._notice_pending = True
+        self._request(
+            lambda: self._app.server.report_notifications(task_id, self._notice_revision),
+            lambda result: self._notifications_arrived(task_id, result),
+        )
+
+    def _notifications_arrived(self, task_id: str, result: dict | None) -> None:
+        self._notice_pending = False
+        row = self._selected()
+        if result is None or result.get("reason") or row is None or row["id"] != task_id or not self._storage_ready:
+            return
+        self._notice_revision = min(result["next_after"], row["revision"])
+        if result["gap"]:
+            self._status.set("任务事件记录不连续，请核对本地任务库。")
+            return
+        if self._operation_pending or not result["events"]:
+            return
+        current = next((event for event in result["events"] if event["revision"] == row["revision"]), None)
+        if current is not None and current["state"] == row["state"] == "succeeded":
+            self._status.set("报告已保存，可打开核对。")
 
     def _mark_view_unavailable(self, text: str) -> None:
         self._api_ready = False

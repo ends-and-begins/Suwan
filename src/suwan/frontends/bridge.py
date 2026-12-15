@@ -302,6 +302,12 @@ class RuntimeThread:
             ))
         return self._submit(self.runtime.report_runtime.control(task_id, action, approved))
 
+    def report_withdraw_source(self, task_id: str, source_id: str) -> Future:
+        return self._submit(self.runtime.report_runtime.control(task_id, "withdraw_source", source_id=source_id))
+
+    def report_notifications(self, task_id: str, after_revision: int) -> Future:
+        return self._submit(self.runtime.report_runtime.notifications(task_id, after_revision))
+
     def notification_current(self, data: dict) -> bool:
         interaction = getattr(self.runtime, "interaction", None)
         if interaction is None:

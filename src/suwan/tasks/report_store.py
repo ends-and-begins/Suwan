@@ -229,6 +229,7 @@ class ReportTaskStore:
 
     @staticmethod
     def _append_event(db: sqlite3.Connection, task_id: str, event: str, step: sqlite3.Row | None) -> None:
+        # The committed event also serves as the durable notification record.
         db.execute(
             """
             INSERT INTO report_event
@@ -365,6 +366,30 @@ class ReportTaskStore:
             self._task(db, task_id)
             rows = db.execute("SELECT * FROM report_event WHERE task_id = ? ORDER BY revision", (task_id,))
             return [dict(row) for row in rows]
+
+    def notifications(self, task_id: str, *, after_revision: int, limit: int = 100) -> dict[str, Any]:
+        """Replay committed notifications by task and revision, stopping at any gap."""
+        if (type(after_revision) is not int or not -1 <= after_revision < 2**63
+                or type(limit) is not int or not 1 <= limit <= 100):
+            raise ValueError("invalid report notification cursor")
+        with self._database() as db:
+            db.execute("BEGIN")
+            tail = self._task(db, task_id)["revision"]
+            if after_revision > tail:
+                return {"events": [], "next_after": after_revision, "gap": True}
+            rows = db.execute(
+                """SELECT revision, event, state, reason, source_id FROM report_event
+                WHERE task_id = ? AND revision > ? AND revision <= ? ORDER BY revision LIMIT ?""",
+                (task_id, after_revision, tail, limit),
+            ).fetchall()
+            events = []
+            cursor = after_revision
+            for row in rows:
+                if row["revision"] != cursor + 1:
+                    return {"events": events, "next_after": cursor, "gap": True}
+                events.append(dict(row))
+                cursor = row["revision"]
+            return {"events": events, "next_after": cursor, "gap": cursor < tail and len(events) < limit}
 
     def claim(self, task_id: str) -> dict[str, Any] | None:
         """Durably start a step and its attempt before returning it for execution."""
@@ -516,6 +541,22 @@ class ReportTaskStore:
                 (task_id,),
             )
             self._transition(db, task_id, "cancelled", "cancelled", reason="cancelled_by_user")
+            return True
+
+    def withdraw_source(self, task_id: str, source_id: str) -> bool:
+        """End the immutable plan and invalidate its registered report without deleting files."""
+        with self._database(write=True) as db:
+            task = self._task(db, task_id)
+            if not any(source["id"] == source_id for source in json.loads(task["sources_json"])):
+                return False
+            if task["reason"] == "source_withdrawn":
+                return task["source_id"] == source_id
+            db.execute(
+                "UPDATE report_step SET state = 'cancelled' WHERE task_id = ? AND state != 'completed'",
+                (task_id,),
+            )
+            self._transition(db, task_id, "cancelled", "source_withdrawn", reason="source_withdrawn",
+                             source_id=source_id)
             return True
 
     def recover_interrupted(

@@ -41,6 +41,30 @@ class ReportDesktopTest(unittest.TestCase):
         self.app.report_button.invoke()
         return self.app.report_window
 
+    def test_withdrawal_menu_targets_selected_source_and_requires_confirmation(self):
+        row = _row(state="succeeded", sources=[{"id": "S01", "name": "甲.md"}, {"id": "S02", "name": "乙.md"}])
+        view = {"tasks": [row], "destination": _DESTINATION, "api_ready": True}
+        with (
+            patch.object(self.app.server, "report_view", side_effect=lambda: _future(view)),
+            patch.object(self.app.server, "report_withdraw_source", return_value=_future({"ok": True})) as revoke,
+            patch("suwan.frontends.report_window.messagebox.askyesno", side_effect=(False, True)),
+        ):
+            window = self._open()
+            self.pump_until(lambda: window.tree.exists(row["id"]))
+            window.tree.selection_set(row["id"])
+            window._show_selection()
+            window._refresh_withdraw_menu()
+            self.assertIn("乙.md", window.withdraw_menu.entrycget(1, "label"))
+            window.withdraw_menu.invoke(1)
+            revoke.assert_not_called()
+            window.withdraw_menu.invoke(1)
+            revoke.assert_called_once_with(row["id"], "S02")
+            row.update(state="cancelled", reason="source_withdrawn", source_id="S02")
+            self.pump_until(lambda: not window._operation_pending)
+            window._render_view(view)
+            self.assertEqual(str(window.open_button.cget("state")), "disabled")
+            self.assertEqual(str(window.withdraw_button.cget("state")), "disabled")
+
     def test_saving_and_declining_do_not_start_and_confirmation_preserves_destination(self):
         rows = []
         view = {"tasks": rows, "destination": _DESTINATION, "api_ready": True}

@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from suwan.tasks.report_store import ReportTaskStore
 
@@ -34,6 +35,30 @@ class ReportTaskAttemptTest(unittest.TestCase):
         second = self.submit("second")
         self.assertEqual(self.submit("first"), first)
         self.assertEqual(self.store.list_tasks(), [self.store.get(second), self.store.get(first)])
+
+    def test_notifications_replay_by_revision_and_stop_at_a_gap(self):
+        task_id = self.submit("notifications")
+        self.assertTrue(self.store.pause(task_id, "paused_by_user"))
+        self.assertTrue(self.store.resume(task_id))
+        self.assertTrue(self.store.cancel(task_id))
+        first = self.store.notifications(task_id, after_revision=-1, limit=2)
+        self.assertEqual([r["revision"] for r in first["events"]], [0, 1])
+        self.assertEqual(first, self.store.notifications(task_id, after_revision=-1, limit=2))
+        second = self.store.notifications(task_id, after_revision=first["next_after"])
+        self.assertEqual([r["event"] for r in second["events"]], ["resumed", "cancelled"])
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM report_event WHERE task_id = ? AND revision = 2", (task_id,))
+        self.assertEqual(self.store.notifications(task_id, after_revision=1),
+                         {"events": [], "next_after": 1, "gap": True})
+
+    def test_failed_event_write_rolls_back_state_and_notification(self):
+        task_id = self.submit("transaction")
+        with patch.object(self.store, "_append_event", side_effect=sqlite3.OperationalError("test write failure")):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.store.cancel(task_id)
+        self.assertEqual(self.store.get(task_id)["state"], "ready")
+        self.assertEqual(self.store.notifications(task_id, after_revision=0),
+                         {"events": [], "next_after": 0, "gap": False})
 
     def test_overview_counts_steps_without_decoding_checkpoint_payload(self):
         older = self.submit("older")
