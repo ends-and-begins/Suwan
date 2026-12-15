@@ -47,10 +47,10 @@ async def remember(
 async def register_user_name(bus, name: str) -> bool:
     """经总线请求名字注册（等待 Identity 应答）。"""
     try:
-        await request(bus, NAME_REGISTER_REQUEST, NAME_UPDATED, {"name": name})
-        return True
+        result = await request(bus, NAME_REGISTER_REQUEST, NAME_UPDATED, {"name": name})
+        return bool(result.get("ok", True))
     except RpcTimeoutError:
-        logger.warning("名字注册应答超时: %s", name)
+        logger.warning("名字登记应答超时")
         return False
 
 

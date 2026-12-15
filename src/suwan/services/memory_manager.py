@@ -16,6 +16,7 @@ class MemoryManager:
         self.on_blocked = on_blocked
         self.epoch = 0
         self.memory.bind_storage_change(self._storage_changed)
+        self.identity.bind_name_writer(self.register_name)
 
     def _storage_changed(self, *, readable: bool) -> None:
         if readable:
@@ -24,7 +25,7 @@ class MemoryManager:
         # A protected store cannot safely answer get_fact/project_identity.
         # Clear projections directly, then revoke work without reading it again.
         self.reset_context()
-        self.identity.register_name(None)
+        self.identity.project_name(None)
         if self.on_blocked:
             self.on_blocked()
 
@@ -37,7 +38,23 @@ class MemoryManager:
 
     def project_identity(self) -> None:
         fact = self.memory.get_fact("user.name")
-        self.identity.register_name(fact.fact_value if fact else None)
+        self.identity.project_name(fact.fact_value if fact else None)
+
+    def register_name(self, name: str | None) -> bool:
+        """Commit a legacy name command to the same fact used by chat and settings."""
+        if name is None:
+            self.memory.forget_fact("user.name")
+            self.changed()
+        else:
+            previous = self.memory.get_fact("user.name")
+            item = self.memory.update_fact("user.name", name)
+            if item is None:
+                return False
+            if previous is None or item.id != previous.id:
+                self.changed(clear_context=previous is not None)
+            else:
+                self.identity.project_name(item.fact_value)
+        return True
 
     def reset_context(self) -> None:
         """Revoke transient derivatives without changing durable source facts."""

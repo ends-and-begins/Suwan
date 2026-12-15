@@ -338,7 +338,14 @@ class RuntimeThread:
             raise self._shutdown_error
 
     def status(self) -> dict:
-        return self.runtime.status()
+        if threading.current_thread() is self._thread:
+            return self.runtime.status()
+        return self.status_view().result(timeout=5)
+
+    def status_view(self) -> Future:
+        async def collect():
+            return self.runtime.status()
+        return self._submit(collect())
 
     def set_api(self, value: bool) -> None:
         self.runtime.set_api_enabled(value)

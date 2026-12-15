@@ -167,11 +167,10 @@ class ChatService(Organ):
         feedback = classify_feedback(user_text)
         if feedback is not None:
             return self._record_feedback(user_text, feedback)
-        current = {key: item.fact_value for key in FACT_LABELS if (item := memory.get_fact(key)) is not None}
+        current = memory.fact_values()
         statement = parse_fact_statement(user_text, current_values=current)
         if statement:
             key, value = statement
-            old = memory.get_fact(key)
             content = f"用户告诉我名字是{value}" if key == "user.name" else f"用户确认{FACT_LABELS[key]}是{value}"
             try:
                 item = memory.update_fact(key, value, content=content, topic=FACT_LABELS[key])
@@ -182,7 +181,7 @@ class ChatService(Organ):
                 return "目前已暂停新增记忆，这条信息没有保存。"
             warning = None
             if self.memory_manager is not None:
-                warning = self.memory_manager.changed(clear_context=old is not None)
+                warning = self.memory_manager.changed(clear_context=key in current)
             elif key == "user.name":
                 await register_user_name(self.bus, value)
             reply = f"已记住，你的{FACT_LABELS[key]}是{value}。"
@@ -190,10 +189,9 @@ class ChatService(Organ):
 
         query_key = fact_query_key(user_text)
         if query_key is not None:
-            item = memory.get_fact(query_key)
-            if item is None:
+            if query_key not in current:
                 return f"你还没有告诉我{FACT_LABELS[query_key]}，我目前不知道。"
-            return f"你目前的{FACT_LABELS[query_key]}是{item.fact_value}。"
+            return f"你目前的{FACT_LABELS[query_key]}是{current[query_key]}。"
 
         epoch = self._memory_epoch()
 

@@ -81,7 +81,7 @@ class RuntimeThreadTest(unittest.TestCase):
             server = RuntimeThread(runtime)
             server.start()
             server.ask("你好").result(timeout=5)
-            with patch.object(runtime.store, "save", side_effect=OSError("injected save failure")):
+            with patch.object(runtime.store, "_write_snapshot", side_effect=OSError("injected save failure")):
                 with self.assertRaisesRegex(OSError, "injected save failure"):
                     server.stop()
             self.assertFalse(server._thread.is_alive())

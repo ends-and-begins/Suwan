@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from abc import ABC
-from typing import Any, ClassVar, Optional
+from typing import Any, ClassVar
 
 from suwan.bus import EventBus, Subscription
 from suwan.clock import Clock
@@ -30,30 +30,63 @@ class Organ(ABC):
         self._subs: list[Subscription] = []
         self._tasks: list[asyncio.Task] = []
         self._started = False
+        self._lifecycle_lock = asyncio.Lock()
 
     # ---------- 生命周期 ----------
     async def start(self) -> None:
         """启动器官：订阅 + 启动内部协程。幂等。"""
-        if self._started:
-            return
-        self._started = True
-        await self._on_start()
+        async with self._lifecycle_lock:
+            if self._started:
+                return
+            try:
+                await self._on_start()
+            except BaseException:
+                await self._release_resources()
+                raise
+            self._started = True
+
+    async def abort_start(self) -> None:
+        """撤销启动时注册的订阅和任务，供装配器回滚未完成的启动。"""
+        async with self._lifecycle_lock:
+            self._started = False
+            await self._release_resources()
 
     async def stop(self) -> None:
         """停止器官：注销订阅、取消内部协程。幂等。"""
-        if not self._started:
-            return
-        self._started = False
-        for sub in list(self._subs):
-            await self._close_sub(sub)
+        async with self._lifecycle_lock:
+            if not self._started:
+                return
+            self._started = False
+            try:
+                await self._release_resources()
+            finally:
+                await self._on_stop()
+
+    async def _release_resources(self) -> None:
+        # Revoke all admissions before waiting for handlers. A blocked publisher
+        # wakes immediately, even when another handler is taking time to exit.
+        current = asyncio.current_task()
+        workers = []
+        for sub in self._subs:
+            sub.unsubscribe()
+            if sub.task is not None and sub.task is not current:
+                workers.append(sub.task)
         self._subs.clear()
-        for task in list(self._tasks):
-            if not task.done():
+        for task in self._tasks:
+            if task is not current:
                 task.cancel()
-        if self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
+                workers.append(task)
         self._tasks.clear()
-        await self._on_stop()
+        if workers:
+            joined = asyncio.gather(*workers, return_exceptions=True)
+            cancelled = False
+            while not joined.done():
+                try:
+                    await asyncio.shield(joined)
+                except asyncio.CancelledError:
+                    cancelled = True
+            if cancelled:
+                raise asyncio.CancelledError
 
     async def _on_start(self) -> None:  # noqa: B027 (有意为空)
         """子类：订阅事件 / 启动循环。"""
@@ -66,13 +99,6 @@ class Organ(ABC):
         sub = self.bus.subscribe(pattern, handler, priority=priority)
         self._subs.append(sub)
         return sub
-
-    async def _close_sub(self, sub: Subscription) -> None:
-        # The bus owns the admission boundary as well as the consumer. Closing
-        # only the worker strands publishers already waiting on its full queue.
-        await sub.close()
-        if sub in self._subs:
-            self._subs.remove(sub)
 
     def _spawn(self, coro: Any) -> asyncio.Task:
         """启动器官内部长驻协程（stop 时会取消）。"""

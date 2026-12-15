@@ -10,7 +10,9 @@ import math
 import os
 import tempfile
 import threading
+from copy import deepcopy
 from datetime import datetime
+from itertools import count
 from pathlib import Path
 
 from suwan.adapters.filestore import DataFileError, atomic_write_json, read_json_checked
@@ -32,17 +34,27 @@ class StateStoreOrgan(Organ):
         self.save_interval = save_interval
         self._acc = 0.0
         self._io_lock = threading.RLock()
+        self._owner_loop: asyncio.AbstractEventLoop | None = None
+        self._owner_thread: int | None = None
+        self._capture_numbers = count(1)
+        self._last_applied = 0
         self._write_error: DataFileError | None = None
 
     async def _on_start(self) -> None:
+        await self._wait_for_io(self._restore)
+        self._owner_loop = asyncio.get_running_loop()
+        self._owner_thread = threading.get_ident()
         self._subscribe(CLOCK_TICK, self._on_tick)
-        await self._wait_for_io(self.restore)
 
     async def _on_stop(self) -> None:
-        if self._write_error is not None:
-            self._log.error("快照写保护：退出时保留原文件：%s", self._write_error)
-            return
-        await self._wait_for_io(self.save)
+        try:
+            if self._write_error is not None:
+                self._log.error("快照写保护：退出时保留原文件：%s", self._write_error)
+                return
+            await self._save_async()
+        finally:
+            self._owner_loop = None
+            self._owner_thread = None
 
     async def _on_tick(self, event) -> None:  # noqa: ANN001
         dt = float(event.data.get("dt", 0.0))
@@ -51,9 +63,9 @@ class StateStoreOrgan(Organ):
         self._acc += dt
         if self._acc >= self.save_interval:
             self._acc = 0.0
-            await self._wait_for_io(self.save)
+            await self._save_async()
 
-    async def _wait_for_io(self, operation):
+    async def _wait_for_io(self, operation, *args):
         """A cancelled waiter cannot abandon a thread which may replace state.
 
         This also covers restore's durable format upgrades. Bus unsubscription
@@ -62,7 +74,7 @@ class StateStoreOrgan(Organ):
         """
         def outcome():
             try:
-                return operation(), None
+                return operation(*args), None
             except BaseException as exc:
                 return None, exc
 
@@ -82,32 +94,71 @@ class StateStoreOrgan(Organ):
 
     # ---------- 快照 ----------
     def snapshot(self) -> dict:
+        return self._on_owner(self._collect_states)
+
+    def _on_owner(self, operation):
+        loop = self._owner_loop
+        if loop is None or not loop.is_running() or threading.get_ident() == self._owner_thread:
+            return operation()
+
+        async def run():
+            return operation()
+
+        return asyncio.run_coroutine_threadsafe(run(), loop).result()
+
+    def _collect_states(self) -> dict:
         # Memory validates disk authority and may revoke identity/history.
         # Do that before collecting any derived state, regardless of organ order.
         memory = self.tracked.get("memory")
         memory_state = memory.state() if memory is not None else None
-        return {name: memory_state if name == "memory" else organ.state()
-                for name, organ in self.tracked.items()}
+        return deepcopy({name: memory_state if name == "memory" else organ.state()
+                         for name, organ in self.tracked.items()})
+
+    def _capture(self) -> tuple[int, str, dict]:
+        if self._write_error is not None:
+            raise self._write_error
+        try:
+            states = self._collect_states()
+        except DataFileError as exc:
+            self._write_error = exc
+            raise
+        return next(self._capture_numbers), self.clock.now().isoformat(timespec="seconds"), states
+
+    async def _save_async(self) -> None:
+        # Capture every organ in this turn, before handing detached data to I/O.
+        await self._wait_for_io(self._write_snapshot, *self._capture())
 
     def save(self) -> None:
+        self._on_owner(self._save_sync)
+
+    def _save_sync(self) -> None:
+        self._write_snapshot(*self._capture())
+
+    def _write_snapshot(self, number: int, timestamp: str, states: dict) -> None:
         with self._io_lock:
             if self._write_error is not None:
                 raise self._write_error
+            if number <= self._last_applied:
+                return
             # Even an explicit save before start must not replace a broken file.
             # Rechecking also protects corruption introduced while running.
             try:
                 previous = self._read_snapshot()
                 organs = dict(previous["organs"]) if previous is not None else {}
-                organs.update(self.snapshot())
-                payload = {"ts": self.clock.now().isoformat(timespec="seconds"), "organs": organs}
+                organs.update(states)
+                payload = {"ts": timestamp, "organs": organs}
                 self._validate_snapshot(payload)
             except DataFileError as exc:
                 self._write_error = exc
                 self._log.error("快照已进入写保护：%s", exc)
                 raise
             atomic_write_json(self.file, payload)
+            self._last_applied = number
 
     def restore(self) -> int:
+        return self._on_owner(self._restore)
+
+    def _restore(self) -> int:
         with self._io_lock:
             try:
                 data = self._read_snapshot()
@@ -116,6 +167,7 @@ class StateStoreOrgan(Organ):
                     # recovery. Require an explicit valid replacement.
                     if self._write_error is not None:
                         raise self._write_error
+                    self._last_applied = next(self._capture_numbers)
                     return 0
                 data = self._upgrade_relation_snapshot(data)
                 restored = 0
@@ -155,6 +207,7 @@ class StateStoreOrgan(Organ):
                 self._log.error("快照已进入写保护：%s", exc)
                 raise
             self._write_error = None
+            self._last_applied = next(self._capture_numbers)
             return restored
 
     def _upgrade_relation_snapshot(self, data: dict) -> dict:

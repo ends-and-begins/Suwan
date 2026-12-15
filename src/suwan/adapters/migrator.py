@@ -140,7 +140,7 @@ def commit(
         fact = memory.bootstrap_identity(identity.user_name or plan.user_name)
         if fact is None and not memory.identity_migrated:
             raise ValueError("身份尚未提交：长期记录已暂停，恢复后可重试旧姓名迁移")
-        identity.user_name = fact.fact_value if fact is not None else None
+        identity.project_name(fact.fact_value if fact is not None else None)
         result["snapshot_name"] = identity.user_name
         if fact is None:
             result["warnings"].append(

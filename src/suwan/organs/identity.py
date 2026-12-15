@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from suwan.bus import EventBus
 from suwan.clock import Clock
 from suwan.events import NAME_REGISTER_REQUEST, NAME_UPDATED
@@ -16,6 +18,7 @@ class IdentityOrgan(Organ):
     def __init__(self, bus: EventBus, clock: Clock, *, history_cap: int = 10) -> None:
         super().__init__(bus, clock)
         self.user_name: str | None = None
+        self._name_writer: Callable[[str | None], bool] | None = None
         self.latest_monologue: str = ""
         self.monologue_history: list[tuple[str, str]] = []  # [(HH:MM, text)]
         self.history_cap = history_cap
@@ -25,14 +28,26 @@ class IdentityOrgan(Organ):
         self._subscribe(NAME_REGISTER_REQUEST, self._on_register_request)
 
     async def _on_register_request(self, event) -> None:  # noqa: ANN001
-        name = str(event.data.get("name", "")).strip()
-        if not name:
-            return
-        self.register_name(name)
-        await self.bus.publish(NAME_UPDATED, {"rid": event.data.get("rid"), "name": self.user_name})
+        name = event.data.get("name")
+        try:
+            ok = isinstance(name, str) and bool(name.strip()) and self.register_name(name.strip())
+        except (OSError, ValueError, TypeError) as exc:
+            self._log.warning("名字登记失败（%s）", type(exc).__name__)
+            ok = False
+        await self.bus.publish(NAME_UPDATED, {"rid": event.data.get("rid"), "ok": ok,
+                                              "name": self.user_name if ok else None})
 
     # ---------- 用户 ----------
-    def register_name(self, name: str | None) -> None:
+    def bind_name_writer(self, writer: Callable[[str | None], bool]) -> None:
+        self._name_writer = writer
+
+    def register_name(self, name: str | None) -> bool:
+        if self._name_writer is not None:
+            return self._name_writer(name)
+        self.project_name(name)
+        return True
+
+    def project_name(self, name: str | None) -> None:
         self.user_name = name
 
     def clear_monologues(self) -> None:

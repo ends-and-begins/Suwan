@@ -20,7 +20,6 @@ from suwan.bus import EventBus
 from suwan.clock import ManualClock
 from suwan.config import Settings
 from suwan.frontends import repl
-from suwan.frontends.bridge import RuntimeThread
 from suwan.organs import memory as memory_module
 from suwan.organs.memory import MemoryItem, MemoryOrgan
 from suwan.organs.relation import RelationOrgan
@@ -101,7 +100,7 @@ class MemoryReadBoundaryTest(unittest.IsolatedAsyncioTestCase):
                 if not entered.wait(5):
                     raise TimeoutError("bounded commit barrier")
                 self.assertFalse(path.exists())
-                observed["gui"] = RuntimeThread.status(SimpleNamespace(runtime=self.runtime))["memory"]
+                observed["gui"] = self.memory.peek_state()
                 worker.start()
                 self.assertTrue(worker_started.wait(2))
                 observed["worker_waited"] = not worker_done.wait(.03)
@@ -133,7 +132,7 @@ class MemoryReadBoundaryTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_status_is_a_detached_no_io_view_and_real_external_deletion_still_blocks(self):
         with patch.object(memory_module, "file_fingerprint", side_effect=AssertionError("GUI disk read")):
-            view = RuntimeThread.status(SimpleNamespace(runtime=self.runtime))["memory"]
+            view = self.runtime.status()["memory"]
             view["count"] = 999
             self.assertEqual(self.runtime.status()["memory"]["count"], 1)
         self.runtime.settings.memories_file.unlink()
@@ -155,7 +154,7 @@ class MemoryReadBoundaryTest(unittest.IsolatedAsyncioTestCase):
         completed, errors = threading.Event(), []
         def read_worker():
             try:
-                self.runtime.store.snapshot()
+                self.memory.read_snapshot()
             except BaseException as exc:
                 errors.append(exc)
             finally:

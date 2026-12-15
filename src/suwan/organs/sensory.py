@@ -20,7 +20,7 @@ class SensoryBufferOrgan(Organ):
     def __init__(self, bus: EventBus, clock: Clock, *, capacity: int = 100) -> None:
         super().__init__(bus, clock)
         self.capacity = capacity
-        self.lines: list[dict] = []  # {kind, text, time}
+        self._lines: list[dict] = []  # {kind, text, time}
         self._cleared_at = 0.0
 
     # ---------- 生命周期 ----------
@@ -58,13 +58,13 @@ class SensoryBufferOrgan(Organ):
     def _push(self, kind: str, text: str) -> None:
         if not text:
             return
-        self.lines.append({"kind": kind, "text": text, "time": self.clock.now()})
-        if len(self.lines) > self.capacity:
-            del self.lines[: len(self.lines) - self.capacity]
+        self._lines.append({"kind": kind, "text": text, "time": self.clock.now()})
+        if len(self._lines) > self.capacity:
+            del self._lines[: len(self._lines) - self.capacity]
 
     # ---------- 读取 ----------
     def clear(self) -> None:
-        self.lines.clear()
+        self._lines.clear()
         self._cleared_at = event_timestamp()
 
     def accepts(self, event) -> bool:
@@ -81,14 +81,19 @@ class SensoryBufferOrgan(Organ):
                 return False
         return True
 
+    @property
+    def lines(self) -> list[dict]:
+        """全部记录的只读视图，保留调用方使用的列表格式。"""
+        return self.recent(len(self._lines))
+
     def recent(self, n: int = 10) -> list[dict]:
-        return self.lines[-n:]
+        return [line.copy() for line in self._lines[-n:]] if n > 0 else []
 
     def as_history_lines(self, n: int = 6) -> str:
         """旧版对话历史样式的文本（[HH:MM:SS] 你/苏晚：…）。"""
         name_map = {"user": "你", "suwan": "苏晚"}
         parts: list[str] = []
-        for line in self.lines[-n:]:
+        for line in self.recent(n):
             ts = line["time"].strftime("%H:%M:%S") if isinstance(line["time"], datetime) else "?"
             speaker = name_map.get(line["kind"], "系统")
             parts.append(f"[{ts}] {speaker}: {line['text']}")
@@ -96,4 +101,4 @@ class SensoryBufferOrgan(Organ):
 
     # ---------- 状态 ----------
     def state(self) -> dict:
-        return {"lines": len(self.lines), "capacity": self.capacity}
+        return {"lines": len(self._lines), "capacity": self.capacity}

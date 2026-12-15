@@ -290,14 +290,7 @@ class SuwanRuntime:
                 # 恢复失败时只撤销订阅和任务，不执行持久化退出钩子，保留原件。
                 try:
                     for component in reversed(attempted):
-                        component._started = False
-                        for sub in list(component._subs):
-                            await sub.close()
-                        component._subs.clear()
-                        for task in component._tasks:
-                            task.cancel()
-                        await asyncio.gather(*component._tasks, return_exceptions=True)
-                        component._tasks.clear()
+                        await component.abort_start()
                 finally:
                     try:
                         await self.bus.stop()
@@ -565,15 +558,9 @@ class SuwanRuntime:
     # ---------- 门面 ----------
     def _reconcile_interaction_state(self) -> None:
         """以当前持久来源清理派生影响；恢复旧快照也不能复活已遗忘来源。"""
-        self.organs["relation"].reconcile()
-        valid = {row["source_id"]: (-1 if row["kind"] == "misunderstood" else 1)
-                 for row in self.organs["relation"].state().get("events", [])
-                 if row["kind"] in {"positive", "misunderstood", "repair"}}
-        self.organs["affect"].modifiers[:] = [m for m in self.organs["affect"].modifiers
-            if not m["source"].startswith("interaction:")
-            or (m["source"][12:] in valid and m["value"] * valid[m["source"][12:]] > 0)]
+        self.organs["affect"].reconcile_feedback(self.organs["relation"].feedback_directions())
 
-    def _memory_storage_blocked(self) -> None:
+    def _memory_storage_blocked(self, generation: int | None = None) -> None:
         """Revoke projections after a storage conflict without rereading memory."""
         try:
             current = asyncio.get_running_loop()
@@ -581,12 +568,15 @@ class SuwanRuntime:
             current = None
         loop = self._owner_loop
         if loop is not None and loop.is_running() and current is not loop:
-            loop.call_soon_threadsafe(self._memory_storage_blocked)
+            loop.call_soon_threadsafe(self._memory_storage_blocked, self.organs["memory"].privacy_generation)
             return
+        if generation is not None and generation != self.organs["memory"].privacy_generation:
+            return  # An explicit reload has already reconciled the newer sources.
+        self.organs["relation"].clear_projection()
+        self.organs["affect"].reconcile_feedback({})
         self._cancel_context_work()
-        self.autonomous_service._privacy_blocked = True
         self._learning_goal_projection = []
-        self._invalidate_activity_sources()
+        self.autonomous_service.reconcile_sources(storage_blocked=True)
         self._invalidate_learning_sources()
 
     def _memory_changed(self, *, clear_context=True) -> None:
@@ -594,13 +584,13 @@ class SuwanRuntime:
         self._reconcile_interaction_state()
         acknowledge_change = self._reply_context.get() is not None
         if not clear_context:
-            self._invalidate_activity_sources()
+            self.autonomous_service.reconcile_sources()
             self._invalidate_learning_sources()
             if acknowledge_change:
                 self._reply_context.set(self.context_epoch())
             return
         self._cancel_context_work()
-        self._invalidate_activity_sources()
+        self.autonomous_service.reconcile_sources()
         self._invalidate_learning_sources()
         if acknowledge_change:
             # Source withdrawal can synchronously reset the learning context
@@ -659,13 +649,6 @@ class SuwanRuntime:
              "kind": "learning_evidence"}
             for row in rows
         ]
-
-    def _invalidate_activity_sources(self) -> None:
-        try:
-            self.autonomous_service.invalidate_sources()
-        except (OSError, ValueError, TypeError) as exc:
-            self.autonomous_service.last_error = f"活动来源清理未完成（{type(exc).__name__}），活动已停止展示和生成。"
-            self._log.warning("%s", self.autonomous_service.last_error)
 
     async def memory_command(self, command: str) -> dict:
         if not self._running:

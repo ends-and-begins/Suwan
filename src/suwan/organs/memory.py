@@ -85,11 +85,11 @@ class MemoryOrgan(Organ):
         self._state_depth = 0
         self._file = Path(file_path)
         self._save_every = max(1, save_every)
-        self.items: list[MemoryItem] = []
+        self._items: list[MemoryItem] = []
         self.recording_enabled = True
         self.identity_migrated = False
-        self.tombstones: set[str] = set()
-        self.retired_receipts: set[str] = set()
+        self._tombstones: set[str] = set()
+        self._retired_receipts: set[str] = set()
         # 运行时隐私代数供持有旧上下文的服务拒绝迟到结果，不是磁盘版本。
         self.privacy_generation = 0
         self._dirty = False
@@ -107,6 +107,26 @@ class MemoryOrgan(Organ):
         self._revision = 0
         self._content_versions: dict[str, int] = {}
         self._published_state = self._state_payload()
+
+    @property
+    def items(self) -> list[MemoryItem]:
+        """Detached compatibility view. A protected store exposes no records."""
+        with self._state_lock:
+            try:
+                self._ensure_writable()
+            except DataFileError:
+                return []
+            return [replace(item) for item in self._items]
+
+    @property
+    def tombstones(self) -> frozenset[str]:
+        with self._state_lock:
+            return frozenset(self._tombstones)
+
+    @property
+    def retired_receipts(self) -> frozenset[str]:
+        with self._state_lock:
+            return frozenset(self._retired_receipts)
 
     @property
     @_locked_memory
@@ -148,13 +168,13 @@ class MemoryOrgan(Organ):
                 result = {"rid": data.get("rid"), "ok": False, "skipped": "stale", "persisted": False}
             elif not self.recording_enabled and not data.get("explicit", False):
                 result = {"rid": data.get("rid"), "ok": False, "skipped": "paused", "persisted": False}
-            elif receipt in self.retired_receipts:
+            elif receipt in self._retired_receipts:
                 result = {"rid": data.get("rid"), "ok": False, "skipped": "deleted", "persisted": False}
             else:
                 occurred_at = data.get("occurred_at")
                 if isinstance(occurred_at, str):
                     occurred_at = datetime.fromisoformat(occurred_at)
-                existing = next((m for m in self.items if receipt is not None and m.receipt == receipt), None)
+                existing = next((m for m in self._items if receipt is not None and m.receipt == receipt), None)
                 item = existing or self.add(
                     data.get("content", ""), data.get("importance", 5.0), data.get("emotion", 50.0),
                     receipt=receipt, kind=data.get("kind", "event"), source=data.get("source", "system"),
@@ -207,7 +227,7 @@ class MemoryOrgan(Organ):
 
     @_locked_memory
     def _hide_stale(self) -> None:
-        self.items = []
+        self._items = []
         self._durable_receipts.clear()
         self._content_versions.clear()
         self.privacy_generation += 1
@@ -341,7 +361,7 @@ class MemoryOrgan(Organ):
         self._ensure_writable()
         if durable:
             return receipt in self._durable_receipts
-        return receipt in self.retired_receipts or any(m.receipt == receipt for m in self.items)
+        return receipt in self._retired_receipts or any(m.receipt == receipt for m in self._items)
 
     def _validate_relations(self, items: list[MemoryItem], tombstones: set[str]) -> None:
         by_id = {m.id: m for m in items}
@@ -397,7 +417,7 @@ class MemoryOrgan(Organ):
                              if parent is not None)
 
     def _validate_parents(self, parents: tuple[str, ...]) -> None:
-        active = {m.id for m in self.items if m.superseded_by is None}
+        active = {m.id for m in self._items if m.superseded_by is None}
         if any(parent not in active for parent in parents):
             raise ValueError("派生来源已删除、已替代或不存在，拒绝迟到结果")
 
@@ -405,7 +425,7 @@ class MemoryOrgan(Organ):
     def sources_valid(self, identifiers) -> bool:
         """仅验证当前可用来源；与 privacy_generation 一同用于异步结果提交。"""
         self._ensure_writable()
-        active = {m.id for m in self.items if m.superseded_by is None}
+        active = {m.id for m in self._items if m.superseded_by is None}
         return all(identifier in active for identifier in identifiers)
 
     @_locked_memory
@@ -424,22 +444,22 @@ class MemoryOrgan(Organ):
             if explicit:
                 raise ValueError("记忆内容不能为空")
             return item
-        if item.id in self.tombstones or receipt is not None and receipt in self.retired_receipts:
+        if item.id in self._tombstones or receipt is not None and receipt in self._retired_receipts:
             raise ValueError("该记忆已被遗忘，拒绝重新导入")
         self._validate_parents(item.derived_from)
-        self._validate_relations(self.items + [item], self.tombstones)
+        self._validate_relations(self._items + [item], self._tombstones)
         def mutation():
-            self.items.append(item)
-            return item
+            self._items.append(item)
+            return replace(item)
         if explicit or persist:
             # 持久来源可以原子确认而不绕过暂停，也不撤销普通新输入。
             return self._transaction(mutation, privacy_change=explicit, content_ids=(item.id,))
-        mutation()
+        result = mutation()
         self._touch((item.id,))
         self._dirty = True
-        if len(self.items) % self._save_every == 0:
+        if len(self._items) % self._save_every == 0:
             self.force_save()
-        return item
+        return result
 
     @_locked_memory
     def import_memory_items(self, items: list[MemoryItem]) -> int:
@@ -448,9 +468,9 @@ class MemoryOrgan(Organ):
         if not self.recording_enabled:
             raise ValueError("记忆新增已暂停，旧数据尚未导入")
         normalized = [self.normalize_item(item, self.clock.now()) for item in items]
-        result = list(self.items)
-        ids = {item.id for item in result} | self.tombstones
-        receipts = {item.receipt for item in result if item.receipt is not None} | self.retired_receipts
+        result = list(self._items)
+        ids = {item.id for item in result} | self._tombstones
+        receipts = {item.receipt for item in result if item.receipt is not None} | self._retired_receipts
         count = 0
         for item in normalized:
             if not item.content or item.id in ids or item.receipt is not None and item.receipt in receipts:
@@ -460,8 +480,8 @@ class MemoryOrgan(Organ):
             if item.receipt is not None:
                 receipts.add(item.receipt)
             count += 1
-        self._validate_relations(result, self.tombstones)
-        self.items = result
+        self._validate_relations(result, self._tombstones)
+        self._items = result
         if count:
             self._dirty = True
             self._touch(item.id for item in normalized if item.id in ids and item.id not in self._content_versions)
@@ -473,7 +493,7 @@ class MemoryOrgan(Organ):
     def _transaction(self, mutation, *, privacy_change: bool = True, content_ids=()):
         """管理动作只在原子写成功后确认；写失败恢复全部内存状态。"""
         self._ensure_writable()
-        previous = copy.deepcopy((self.items, self.tombstones, self.retired_receipts, self.recording_enabled,
+        previous = copy.deepcopy((self._items, self._tombstones, self._retired_receipts, self.recording_enabled,
                                   self.identity_migrated, self._dirty, self._durable_receipts, self.privacy_generation,
                                   self._revision, self._content_versions))
         try:
@@ -485,7 +505,7 @@ class MemoryOrgan(Organ):
                 self.privacy_generation += 1
             return result
         except BaseException:
-            (self.items, self.tombstones, self.retired_receipts, self.recording_enabled,
+            (self._items, self._tombstones, self._retired_receipts, self.recording_enabled,
              self.identity_migrated, self._dirty, self._durable_receipts, self.privacy_generation,
              self._revision, self._content_versions) = previous
             if self._read_error is not None:
@@ -493,9 +513,16 @@ class MemoryOrgan(Organ):
             raise
 
     @_locked_memory
+    def fact_values(self) -> dict[str, str]:
+        """Read the current fact values together under one authority check."""
+        self._ensure_writable()
+        return {item.fact_key: item.fact_value for item in self._items
+                if item.kind == "fact" and item.superseded_by is None}
+
+    @_locked_memory
     def get_fact(self, key: str) -> MemoryItem | None:
         self._ensure_writable()
-        return next((m for m in reversed(self.items) if m.kind == "fact" and m.fact_key == key and m.superseded_by is None), None)
+        return next((replace(m) for m in reversed(self._items) if m.kind == "fact" and m.fact_key == key and m.superseded_by is None), None)
 
     @_locked_memory
     def update_fact(self, key: str, value: str, content: str | None = None, *, source: str = "user", topic: str = "",
@@ -518,20 +545,20 @@ class MemoryOrgan(Organ):
             # 来源，否则清理旧派生物时会把刚确认的新事实一起删除。
             raise ValueError("新事实不能依赖正在替代的事实或其派生记录")
         def mutation():
-            self.items = [replace(m, superseded_by=item.id) if previous is not None and m.id == previous.id else m for m in self.items]
-            self.items.append(item)
+            self._items = [replace(m, superseded_by=item.id) if previous is not None and m.id == previous.id else m for m in self._items]
+            self._items.append(item)
             if key == "user.name":
                 self.identity_migrated = True
             # 旧事实派生出的总结不再进入上下文，也不允许旧调用迟到重建。
             if previous is not None:
                 self._delete_ids(self._descendants({previous.id}) - {previous.id})
-            return item
+            return replace(item)
         return self._transaction(mutation, privacy_change=previous is not None or explicit, content_ids=(item.id,))
 
     @_locked_memory
     def correct(self, item_id: str, content: str, fact_value: str | None = None, *, explicit: bool = True) -> MemoryItem:
         self._ensure_writable()
-        old = next((m for m in self.items if m.id == item_id), None)
+        old = next((m for m in self._items if m.id == item_id), None)
         if old is None:
             raise KeyError("记忆ID不存在")
         if not isinstance(content, str) or not content.strip():
@@ -549,23 +576,23 @@ class MemoryOrgan(Organ):
         item = self.normalize_item(replace(old, content=content.strip(), source="manual"), self.clock.now())
         def mutation():
             self._delete_ids(self._descendants({item_id}) - {item_id})
-            self.items = [item if m.id == item_id else m for m in self.items]
-            return item
+            self._items = [item if m.id == item_id else m for m in self._items]
+            return replace(item)
         return self._transaction(mutation, content_ids=(item.id,))
 
     def _descendants(self, identifiers: set[str]) -> set[str]:
         identifiers = set(identifiers)
         while True:
-            more = {m.id for m in self.items if set(m.derived_from) & identifiers}
+            more = {m.id for m in self._items if set(m.derived_from) & identifiers}
             if more <= identifiers:
                 return identifiers
             identifiers |= more
 
     def _delete_ids(self, identifiers: set[str]) -> list[str]:
-        removed = [m for m in self.items if m.id in identifiers]
-        self.items = [m for m in self.items if m.id not in identifiers]
-        self.tombstones.update(m.id for m in removed)
-        self.retired_receipts.update(m.receipt for m in removed if m.receipt is not None)
+        removed = [m for m in self._items if m.id in identifiers]
+        self._items = [m for m in self._items if m.id not in identifiers]
+        self._tombstones.update(m.id for m in removed)
+        self._retired_receipts.update(m.receipt for m in removed if m.receipt is not None)
         for item in removed:
             self._content_versions.pop(item.id, None)
         return [m.id for m in removed]
@@ -573,10 +600,10 @@ class MemoryOrgan(Organ):
     @_locked_memory
     def delete(self, item_id: str, cascade: bool = True) -> list[str]:
         self._ensure_writable()
-        item = next((m for m in self.items if m.id == item_id), None)
+        item = next((m for m in self._items if m.id == item_id), None)
         if item is None:
             return []
-        identifiers = ({m.id for m in self.items if m.kind == "fact" and m.fact_key == item.fact_key}
+        identifiers = ({m.id for m in self._items if m.kind == "fact" and m.fact_key == item.fact_key}
                        if item.kind == "fact" else {item_id})
         descendants = self._descendants(identifiers)
         if not cascade and descendants != identifiers:
@@ -590,7 +617,7 @@ class MemoryOrgan(Organ):
     @_locked_memory
     def forget_fact(self, key: str) -> list[str]:
         self._ensure_writable()
-        item = next((m for m in self.items if m.kind == "fact" and m.fact_key == key), None)
+        item = next((m for m in self._items if m.kind == "fact" and m.fact_key == key), None)
         if item is not None:
             return self.delete(item.id)
         if key == "user.name" and not self.identity_migrated:
@@ -627,8 +654,8 @@ class MemoryOrgan(Organ):
                 item = self.normalize_item(MemoryItem(f"用户名字是{name.strip()}", importance=8, created=self.clock.now(),
                                           kind="fact", source="legacy_state", fact_key="user.name",
                                           fact_value=name.strip(), topic="姓名"), self.clock.now())
-                self.items.append(item)
-                existing = item
+                self._items.append(item)
+                existing = replace(item)
             self.identity_migrated = True
             return existing
         return self._transaction(mutation, privacy_change=False)
@@ -639,22 +666,22 @@ class MemoryOrgan(Organ):
         self._ensure_writable()
         if kind is not None and kind not in KINDS:
             raise ValueError("未知记忆类型")
-        records = [m for m in reversed(self.items)
+        records = [m for m in reversed(self._items)
                    if (include_superseded or m.superseded_by is None) and (kind is None or m.kind == kind)]
         start = max(0, offset)
-        return records[start:start + max(0, limit)]
+        return [replace(item) for item in records[start:start + max(0, limit)]]
 
     @_locked_memory
     def count_items(self, *, kind: str | None = None) -> int:
         self._ensure_writable()
         if kind is not None and kind not in KINDS:
             raise ValueError("未知记忆类型")
-        return sum(m.superseded_by is None and (kind is None or m.kind == kind) for m in self.items)
+        return sum(m.superseded_by is None and (kind is None or m.kind == kind) for m in self._items)
 
     @_locked_memory
     def get_item(self, item_id: str) -> MemoryItem | None:
         self._ensure_writable()
-        return next((m for m in self.items if m.id == item_id), None)
+        return next((replace(m) for m in self._items if m.id == item_id), None)
 
     @staticmethod
     def _record(item: MemoryItem) -> dict:
@@ -689,12 +716,12 @@ class MemoryOrgan(Organ):
         self._ensure_writable()
         if not self._dirty and self._disk_fingerprint is not None and self._legacy_bytes is None:
             return
-        self._validate_relations(self.items, self.tombstones)
-        if any(m.receipt in self.retired_receipts for m in self.items if m.receipt is not None):
+        self._validate_relations(self._items, self._tombstones)
+        if any(m.receipt in self._retired_receipts for m in self._items if m.receipt is not None):
             raise ValueError("已遗忘收据不能重新出现")
         data = {"version": 2, "recording_enabled": self.recording_enabled, "identity_migrated": self.identity_migrated,
-                "items": [self._record(m) for m in self.items], "tombstones": sorted(self.tombstones),
-                "retired_receipts": sorted(self.retired_receipts)}
+                "items": [self._record(m) for m in self._items], "tombstones": sorted(self._tombstones),
+                "retired_receipts": sorted(self._retired_receipts)}
         self._backup_legacy()
         text = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False)
         try:
@@ -705,7 +732,7 @@ class MemoryOrgan(Organ):
             self._hide_stale()
             raise
         self._dirty = False
-        self._durable_receipts = {m.receipt for m in self.items if m.receipt is not None} | self.retired_receipts
+        self._durable_receipts = {m.receipt for m in self._items if m.receipt is not None} | self._retired_receipts
         self._legacy_bytes = None
         self._touch()
 
@@ -778,8 +805,8 @@ class MemoryOrgan(Organ):
                 raise
             raise error from exc
         if not validate_only:
-            self.items, self.recording_enabled, self.identity_migrated = loaded, recording, migrated
-            self.tombstones, self.retired_receipts = tombstones, retired
+            self._items, self.recording_enabled, self.identity_migrated = loaded, recording, migrated
+            self._tombstones, self._retired_receipts = tombstones, retired
             self._legacy_bytes = legacy_bytes
             self._durable_receipts = receipts | retired
             self._dirty = False
@@ -788,7 +815,7 @@ class MemoryOrgan(Organ):
             self._disk_fingerprint = fingerprint
             self._disk_revision = revision
             self._touch()
-            self._content_versions = {item.id: self._revision for item in self.items}
+            self._content_versions = {item.id: self._revision for item in self._items}
 
     def _decay_factor(self, item: MemoryItem) -> float:
         base = item.created if item.created is not None else self.clock.now()
@@ -799,8 +826,9 @@ class MemoryOrgan(Organ):
     def search(self, query: str, limit: int = 3, kinds=None, include_generated: bool = False):
         self._ensure_writable()
         from suwan.retrieval import search_memories
-        return search_memories(self.items, query, limit=limit, kinds=kinds,
+        hits = search_memories(self._items, query, limit=limit, kinds=kinds,
                                include_generated=include_generated, now=self.clock.now())
+        return [replace(hit, item=replace(hit.item)) for hit in hits]
 
     def recall_by_keyword(self, keyword: str, limit: int = 3) -> list[MemoryItem]:
         return [hit.item for hit in self.search(keyword, limit=limit) if hit.item.importance > 0]
@@ -808,7 +836,7 @@ class MemoryOrgan(Organ):
     @_locked_memory
     def _active(self) -> list[MemoryItem]:
         self._ensure_writable()
-        return [m for m in self.items if m.superseded_by is None]
+        return [m for m in self._items if m.superseded_by is None]
 
     @staticmethod
     def is_context_safe(item: MemoryItem) -> bool:
@@ -818,24 +846,23 @@ class MemoryOrgan(Organ):
     @_locked_memory
     def _context_active(self) -> list[MemoryItem]:
         """旧自动产物保留供显式管理；缺少可靠来源标记时不自动再传播。"""
-        self._ensure_writable()
         return [m for m in self._active() if self.is_context_safe(m)]
 
     def recall_random(self, limit: int = 3, *, context_only: bool = False) -> list[MemoryItem]:
         records = self._context_active() if context_only else self._active()
         candidates = [m for m in records if random.random() < self._decay_factor(m)]
-        return random.sample(candidates, min(max(0, limit), len(candidates)))
+        return [replace(item) for item in random.sample(candidates, min(max(0, limit), len(candidates)))]
 
     def get_recent(self, n: int = 20) -> list[MemoryItem]:
-        return self._active()[-max(0, n):] if n > 0 else []
+        return [replace(item) for item in self._active()[-n:]] if n > 0 else []
 
     def get_context_recent(self, n: int = 20) -> list[MemoryItem]:
         """后台上下文专用近期记录；不替旧产物猜测或伪造派生来源。"""
-        return self._context_active()[-max(0, n):] if n > 0 else []
+        return [replace(item) for item in self._context_active()[-n:]] if n > 0 else []
 
     def get_random_fragments(self, n: int = 5, *, context_only: bool = False) -> list[MemoryItem]:
         candidates = self._context_active() if context_only else self._active()
-        return random.sample(candidates, min(max(0, n), len(candidates)))
+        return [replace(item) for item in random.sample(candidates, min(max(0, n), len(candidates)))]
 
     def get_high_importance_memory(self, min_importance: float = 7.0) -> MemoryItem | None:
         candidates = [m for m in self._active() if m.importance >= min_importance]
@@ -844,13 +871,13 @@ class MemoryOrgan(Organ):
         for _ in range(10):
             item = random.choice(candidates)
             if random.random() < self._decay_factor(item):
-                return item
-        return random.choice(candidates)
+                return replace(item)
+        return replace(random.choice(candidates))
 
     @_locked_memory
     def cleanup_old(self, min_importance: float = 3.0, max_age_days: int = 90) -> int:
         self._ensure_writable()
-        identifiers = {m.id for m in self.items if m.kind != "fact" and m.importance < min_importance
+        identifiers = {m.id for m in self._items if m.kind != "fact" and m.importance < min_importance
                        and (self.clock.now() - (m.created or self.clock.now())).days > max_age_days}
         if not identifiers:
             return 0
@@ -869,7 +896,7 @@ class MemoryOrgan(Organ):
         """One validated, detached view for an entire projection calculation."""
         self._ensure_writable()
         return MemoryReadSnapshot(
-            self._revision, tuple(replace(item) for item in self.items),
+            self._revision, tuple(replace(item) for item in self._items),
             frozenset(self._durable_receipts),
             MappingProxyType(dict(self._content_versions)),
         )
@@ -883,7 +910,7 @@ class MemoryOrgan(Organ):
         return self._state_payload()
 
     def _state_payload(self) -> dict:
-        return {"count": sum(m.superseded_by is None for m in self.items), "total_count": len(self.items), "dirty": self._dirty,
+        return {"count": sum(m.superseded_by is None for m in self._items), "total_count": len(self._items), "dirty": self._dirty,
                 "file": str(self._file), "write_blocked": self._read_error is not None,
                 "recording_enabled": self.recording_enabled, "version": 2,
-                "forgotten_count": len(self.tombstones)}
+                "forgotten_count": len(self._tombstones)}

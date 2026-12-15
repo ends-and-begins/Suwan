@@ -103,6 +103,12 @@ class RelationOrgan(Organ):
             self.closeness = max(0.0, min(100.0, self.closeness + delta * 0.5))
             self.trust = max(0.0, min(100.0, self.trust + delta * 0.1))
 
+    def feedback_directions(self) -> dict[str, int]:
+        """Return the currently projected feedback source IDs and their mood direction."""
+        self.reconcile()
+        return {row["source_id"]: (-1 if row["kind"] == "misunderstood" else 1)
+                for row in self._events if row["kind"] in {"positive", "misunderstood", "repair"}}
+
     def reconcile(self) -> None:
         """只从仍有效的记忆计算。重建过程没有正文/文件名缓存或独立账本。"""
         if self._memory is None:
@@ -267,11 +273,15 @@ class RelationOrgan(Organ):
             self._baseline = {field: _bounded(float(data[field])) for field in ("closeness", "trust")}
             self._legacy_imported = True
             self._baseline_sources = set()
+        self.clear_projection()
+        self.reconcile()
+
+    def clear_projection(self) -> None:
+        """撤销依赖记忆来源的关系增量，保留历史基线供重载后重建。"""
         self.closeness, self.trust = self._baseline["closeness"], self._baseline["trust"]
-        self._events = []
+        self._events.clear()
         self._projected_revision = None
         self._fingerprints.clear()
-        self.reconcile()
 
     # ---------- 状态 ----------
     def state(self) -> dict:

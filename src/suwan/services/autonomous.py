@@ -94,7 +94,7 @@ class AutonomousService(Organ):
     async def _on_trigger(self, event) -> None:  # noqa: ANN001
         async with self._advance_lock:
             await self.initialise()
-            if not self._refresh_sources():
+            if not self.reconcile_sources():
                 return
             if self._paused() or self._o("circadian").is_sleeping or self._o("circadian").energy < self.min_energy:
                 return
@@ -191,7 +191,9 @@ class AutonomousService(Organ):
             self._source_cache[key] = source_fingerprint(item)
         return self._source_cache[key]
 
-    def _refresh_sources(self) -> bool:
+    def reconcile_sources(self, *, storage_blocked: bool = False) -> bool:
+        if storage_blocked:
+            self._privacy_blocked = True
         try:
             self.invalidate_sources()
             return True
@@ -238,7 +240,7 @@ class AutonomousService(Organ):
             for identifier in row["source_ids"])
 
     def view(self) -> dict:
-        if not self._refresh_sources():
+        if not self.reconcile_sources():
             return {"paused": True, "last_error": self.last_error, "activities": []}
         return self._current_view()
 
@@ -251,7 +253,7 @@ class AutonomousService(Organ):
 
     def desktop_snapshot(self) -> tuple[dict, list[dict]]:
         """One source validation for recent metadata and the full work registry."""
-        if not self._refresh_sources():
+        if not self.reconcile_sources():
             return {"paused": True, "last_error": self.last_error, "activities": []}, []
         works = [dict(row) for row in self.journal.records
                  if row["action"] == "creation" and row["status"] == "completed"
@@ -259,7 +261,7 @@ class AutonomousService(Organ):
         return self._current_view(), works
 
     def feedback(self, identifier: str, liked: bool) -> dict:
-        if not self._refresh_sources():
+        if not self.reconcile_sources():
             return {"ok": False, "text": self.last_error}
         row = self.journal.get(identifier)
         if row is None or row["status"] != "completed" or type(liked) is not bool:
@@ -269,7 +271,7 @@ class AutonomousService(Organ):
 
     async def command(self, action: str, activity_id: str | None = None) -> dict:
         await self.initialise()
-        if not self._refresh_sources():
+        if not self.reconcile_sources():
             return {"ok": False, "text": self.last_error}
         if action == "continue" and activity_id is None:
             action = "resume"
@@ -463,7 +465,7 @@ class AutonomousService(Organ):
         return text, True
 
     async def _advance_activity(self, identifier: str) -> None:
-        if not self._refresh_sources():
+        if not self.reconcile_sources():
             return
         row = self.journal.get(identifier)
         if row is None or row["status"] not in {"active", "paused"}:

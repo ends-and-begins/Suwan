@@ -20,6 +20,7 @@ import math
 import threading
 import time as _time
 from collections import defaultdict
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
@@ -214,7 +215,8 @@ class EventBus:
     # ---------- 发布 ----------
     async def publish(self, topic: str, data: dict[str, Any] | None = None, *, persist: bool = True) -> None:
         """发布事件，队满时背压等待；关闭的订阅丢弃待投递项并唤醒发布者。"""
-        event = Event(topic=topic, data=dict(data or {}))
+        # Capture the sender's data before persistence or backpressure can yield.
+        event = Event(topic=topic, data=deepcopy(dict(data or {})))
         if persist and self._persist_path is not None:
             await self._persist(event)
         await self._dispatch(event)
@@ -268,7 +270,9 @@ class EventBus:
             event = (await sub.queue.get()).event
             sub.active += 1
             try:
-                await sub.handler(event)
+                # Both live and replayed events share the private queue snapshot.
+                # Handlers may retain or modify their own delivery.
+                await sub.handler(Event(event.topic, deepcopy(event.data), event.ts))
                 self._total_delivered += 1
             except asyncio.CancelledError:
                 if sub.cancelled:

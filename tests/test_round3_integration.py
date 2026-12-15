@@ -1,4 +1,6 @@
 """跨模块故障回归：来源、派生情绪、偏好事务及最新问题预算。"""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import tempfile
@@ -6,6 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from suwan.adapters.filestore import DataFileError
 from suwan.app import SuwanRuntime
 from suwan.clock import ManualClock
 from suwan.config import Settings
@@ -49,6 +52,48 @@ class InteractionIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(self.runtime.organs["relation"].state()["events"][0]["kind"], "misunderstood")
         self.assertEqual(self.impacts(), [])
+
+    async def test_unreadable_source_withdraws_feedback_until_valid_reload(self):
+        runtime = self.runtime
+        await runtime.ask("这次解释很有帮助")
+        affect = runtime.organs["affect"]
+        affect.add_impact("unrelated", 2)
+        before = runtime.status()["relation"]
+        self.assertEqual(len(before["events"]), 1)
+        self.assertEqual(len(self.impacts()), 1)
+        path = self.settings.memories_file
+        original = path.read_bytes()
+        path.write_bytes(b"{")
+        result = await runtime.memory_command("/memory status")
+        self.assertFalse(result["ok"])
+        status = runtime.status()
+        self.assertTrue(status["memory"]["write_blocked"])
+        self.assertEqual(status["relation"]["events"], [])
+        for field in ("closeness", "trust"):
+            self.assertEqual(status["relation"][field], before["legacy_baseline"][field])
+        self.assertEqual([m["source"] for m in status["affect"]["modifiers"]], ["unrelated"])
+        self.assertEqual(runtime.store.snapshot()["relation"]["events"], [])
+        path.write_bytes(original)
+        runtime.organs["memory"].reload()
+        self.assertEqual(runtime.status()["relation"], before)
+
+    async def test_queued_storage_alarm_cannot_clear_reloaded_feedback(self):
+        runtime = self.runtime
+        await runtime.ask("这次解释很有帮助")
+        before = runtime.status()["relation"]
+        memory = runtime.organs["memory"]
+        path = self.settings.memories_file
+        original = path.read_bytes()
+        path.write_bytes(b"{")
+        # Hold the loop for one turn while the reader queues its alarm.
+        with ThreadPoolExecutor(max_workers=1) as reader:
+            with self.assertRaises(DataFileError):
+                reader.submit(memory.count_items).result(timeout=3)
+        path.write_bytes(original)
+        memory.reload()
+        await asyncio.sleep(0)
+        self.assertEqual(len(before["events"]), 1)
+        self.assertEqual(runtime.status()["relation"], before)
 
     async def test_old_snapshot_cannot_restore_forgotten_emotion_after_snapshot_save_failure(self):
         await self.runtime.ask("这次解释很有帮助")

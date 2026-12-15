@@ -97,6 +97,14 @@ class AffectOrgan(Organ):
         decay_rate = abs(value) / (hours * 3600.0)
         self.modifiers.append({"source": source, "value": value, "decay_rate": decay_rate})
 
+    def reconcile_feedback(self, directions: dict[str, int]) -> None:
+        """Remove mood effects whose feedback was withdrawn or corrected."""
+        self.modifiers[:] = [
+            effect for effect in self.modifiers
+            if not effect["source"].startswith("interaction:")
+            or effect["value"] * directions.get(effect["source"].removeprefix("interaction:"), 0) > 0
+        ]
+
     def _decay_modifiers(self, step: float) -> None:
         for m in self.modifiers[:]:
             if m["value"] > 0:

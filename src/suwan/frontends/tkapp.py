@@ -78,6 +78,7 @@ class TkApp:
         self._memory_search_text = ""
         self._interaction_generation = 0
         self._interaction_pending = False
+        self._status_pending = False
         self._interaction_mutating = False
         self._activity_generation = 0
         self._activity_pending = False
@@ -1567,10 +1568,10 @@ class TkApp:
 
     def _sync_settings_from_runtime(self) -> None:
         """启动时按运行时实际状态回填控件（含自动选中的供应商）。"""
-        provider = getattr(self.server.runtime.llm, "provider", "mimo")
+        flags = self.server.status()["flags"]
+        provider = flags["llm_provider"]
         self.provider_var.set(PROVIDER_LABELS.get(provider, provider))
         self._refresh_model_options(provider)
-        flags = self.server.status().get("flags", {})
         self.api_var.set(bool(flags.get("api", False)))
         self.net_var.set(bool(flags.get("network", False)))
 
@@ -2168,8 +2169,19 @@ class TkApp:
         self._after(2000, self._schedule_views)
 
     def _refresh_status(self) -> None:
+        if self._status_pending or self._closing:
+            return
+        epoch = self.server.context_epoch()
+        future = self.server.status_view()
+        self._status_pending = True
+        future.add_done_callback(lambda done: self._queue_ui(self._render_status, done, epoch))
+
+    def _render_status(self, future, epoch) -> None:
+        self._status_pending = False
+        if self._closing or not self.server.context_current(epoch):
+            return
         try:
-            status = self.server.status()
+            status = future.result()
             v = status["vitals"]
             flags = status["flags"]
             line = (
